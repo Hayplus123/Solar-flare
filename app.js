@@ -1,13 +1,3 @@
-// NOAA Live & Forecast Endpoints
-const ENDPOINTS = {
-    kp: 'https://services.swpc.noaa.gov/json/planetary_k_index_1m.json',
-    xray: 'https://services.swpc.noaa.gov/json/goes/primary/xrays-6-hour.json',
-    solarWind: 'https://services.swpc.noaa.gov/json/rtsw/rtsw_wind_1m.json',
-    imf: 'https://services.swpc.noaa.gov/json/rtsw/rtsw_mag_1m.json',
-    noaa3DayKp: 'https://services.swpc.noaa.gov/products/noaa-planetary-k-index-forecast.json',
-    noaaFlareProb: 'https://services.swpc.noaa.gov/json/solar_probabilities.json'
-};
-
 const GAS_ALERT_URL = 'https://script.google.com/macros/s/AKfycbys99AC4kvUTWytVrMur4mPFBqxnd2r4tpYPLi7TbOcxscCdccETYKq8JJCUa8USHtr/exec';
 // Columns: A=Timestamp, B=Kp, C=Flare, D=X-Ray Flux (W/m²), E=WindSpeed, F=WindDensity
 const SHEET_CSV_URL = 'https://docs.google.com/spreadsheets/d/1uVUNHmMixQ4FHuhcjaZVHm2jGaB7an5TQ04h72rzCXA/gviz/tq?tqx=out:csv&sheet=Telemetry_Logs';
@@ -66,6 +56,10 @@ if (savedVersion === STORAGE_VERSION && savedDate === todayUtcStr) {
     telemetryHistory = [];
 }
 
+function getBackendUrl() {
+    return (localStorage.getItem('solar_gas_url') || GAS_ALERT_URL).trim();
+}
+
 // App Initialization
 document.addEventListener('DOMContentLoaded', () => {
     initClock();
@@ -79,10 +73,10 @@ document.addEventListener('DOMContentLoaded', () => {
         updateUI({ kp: 2.0, xrayFlux: 1e-7, solarWindSpeed: 410, solarWindDensity: 5.2 }, false);
     }
 
-    // On Logon: Pull last 100 rows from Sheet -> or fallback to NOAA -> or show No Internet banner
+    // On Logon: Pull last 100 rows from Sheet -> or call backend -> or show No Internet banner
     runSyncCycle();
 
-    // Precision 5-Second Aligned Ticker (Fires on seconds ending in 0 or 5)
+    // Precision 5-Second Aligned Ticker: calls backend function to fetch telemetry
     let lastFetchedSecond = -1;
     setInterval(() => {
         const now = new Date();
@@ -220,7 +214,6 @@ async function syncFromSheetOnLoad(limit = LAST_ROWS_LIMIT) {
             .split('\n')
             .map(row => row.split(',').map(cell => cell.replace(/^"|"$/g, '').trim()));
 
-        // Parse all valid rows (skip header row 0)
         // Columns: r[0]=Timestamp, r[1]=Kp, r[2]=Flare, r[3]=X-Ray Flux (W/m²), r[4]=WindSpeed, r[5]=WindDensity
         const parsedRows = rows.slice(1)
             .filter(r => r.length >= 4 && r[0] && r[1] !== undefined)
@@ -255,7 +248,6 @@ async function syncFromSheetOnLoad(limit = LAST_ROWS_LIMIT) {
             .filter(item => item.time !== '00:00:00' && !isNaN(item.kp) && item.kp >= 0 && item.kp <= 9.0);
 
         if (parsedRows.length > 0) {
-            // Take the LAST `limit` (100) rows — from the end of the sheet, or all available if fewer than 100
             const lastRows = parsedRows.slice(-limit);
             telemetryHistory = lastRows;
             lastSheetTimestampMs = Math.max(...lastRows.map(r => r.timestampMs).filter(t => t > 0), 0);
@@ -282,7 +274,7 @@ async function syncFromSheetOnLoad(limit = LAST_ROWS_LIMIT) {
         return true;
 
     } catch (err) {
-        console.warn('Google Sheet offline — falling back to direct NOAA fetch.', err);
+        console.warn('Google Sheet offline — falling back to backend fetch.', err);
         return false;
     }
 }
@@ -291,24 +283,15 @@ async function syncFromSheetOnLoad(limit = LAST_ROWS_LIMIT) {
 async function runSyncCycle() {
     if (isSimulationMode) return;
 
-    // Step A: Try Google Sheet first (updates chart with last 100 rows)
     const sheetOk = await syncFromSheetOnLoad(LAST_ROWS_LIMIT);
     if (sheetOk) {
         await fetchData(false);
         return;
     }
 
-    // Step B: Sheet failed -> Fetch directly from NOAA on its own
-    try {
-        const res = await fetch(ENDPOINTS.kp, { cache: 'no-store' });
-        if (!res.ok) throw new Error('NOAA unreachable');
-
-        showNoInternetBanner(false);
-        setConnectionStatus('sim', 'Sheet Offline — Direct NOAA Active');
-        await fetchData(true);
-
-    } catch (noaaErr) {
-        // Step C: BOTH Sheet and NOAA failed -> No Internet Notification
+    // Sheet failed -> call backend function directly
+    const backendOk = await fetchData(true);
+    if (!backendOk) {
         isOnline = false;
         showNoInternetBanner(true);
         setConnectionStatus('offline', 'No Internet Connection');
@@ -322,7 +305,7 @@ async function runSyncCycle() {
 // --- 3. FLUSH ONLY UPDATES NEWER THAN THE SHEET'S LAST UPDATE ---
 async function flushOfflineQueue(sheetLastMs = 0) {
     if (offlineQueue.length === 0) return;
-    const url = localStorage.getItem('solar_gas_url') || GAS_ALERT_URL;
+    const url = getBackendUrl();
     if (!url) return;
 
     offlineQueue = offlineQueue.filter(item => {
@@ -348,12 +331,11 @@ async function flushOfflineQueue(sheetLastMs = 0) {
     }
 }
 
-// Webhook & Google Sheets Logger with Offline Fallback Queue
 async function sendWebhookAlert(kpVal, flareVal, xrayFlux, windSpeed, windDensity, isAlertTrigger = false) {
     const isMOrAbove = flareVal.startsWith('M') || flareVal.startsWith('X');
     if (isAlertTrigger && kpVal < 4.0 && !isMOrAbove) return;
 
-    const url = localStorage.getItem('solar_gas_url') || GAS_ALERT_URL;
+    const url = getBackendUrl();
     if (!url) return;
 
     const payload = {
@@ -381,7 +363,7 @@ async function sendWebhookAlert(kpVal, flareVal, xrayFlux, windSpeed, windDensit
 }
 
 async function sendTestAlert() {
-    const url = localStorage.getItem('solar_gas_url') || GAS_ALERT_URL;
+    const url = getBackendUrl();
     if (!url) {
         alert('Please save your Google Apps Script Web App URL first.');
         return;
@@ -436,96 +418,50 @@ async function sendTestAlert() {
     }
 }
 
-async function fetchSolarObservationData() {
-    try {
-        const imfRes = await fetch(ENDPOINTS.imf);
-        const imfData = await imfRes.json();
-        const latestImf = imfData[imfData.length - 1];
-        latestObservationalData.bz = parseFloat(latestImf.bz_gsm || latestImf[3] || 0);
-    } catch (e) { console.warn('IMF Bz fetch failed', e); }
-
-    try {
-        const probRes = await fetch(ENDPOINTS.noaaFlareProb);
-        const probData = await probRes.json();
-        if (probData && probData.length > 0) {
-            const todayProb = probData[0];
-            latestObservationalData.noaaMClassProb = parseInt(todayProb.m_class_prob || todayProb.c_class_prob || 15);
-            latestObservationalData.noaaXClassProb = parseInt(todayProb.x_class_prob || 1);
-        }
-    } catch (e) { console.warn('NOAA Flare Probability fetch failed', e); }
-
-    try {
-        const kpModelRes = await fetch(ENDPOINTS.noaa3DayKp);
-        const kpModelData = await kpModelRes.json();
-        if (kpModelData && kpModelData.length > 1) {
-            const upcomingKps = kpModelData.slice(1, 9).map(row => parseFloat(row[1] || 0));
-            latestObservationalData.noaaMaxForecastKp = Math.max(...upcomingKps);
-        }
-    } catch (e) { console.warn('NOAA 3-Day Kp Model fetch failed', e); }
-}
-
+// Calls the Google Apps Script backend to fetch telemetry every 5s
 async function fetchData(isTick = false) {
     if (isSimulationMode) {
         loadSimulationData(isTick);
-        return;
+        return true;
     }
 
+    const backendUrl = getBackendUrl();
+    if (!backendUrl) return false;
+
     try {
-        setConnectionStatus('loading', 'Updating NOAA Telemetry...');
-        await fetchSolarObservationData();
+        setConnectionStatus('loading', 'Fetching via Backend...');
+        const res = await fetch(`${backendUrl}?action=telemetry&_=${Date.now()}`, { cache: 'no-store' });
+        if (!res.ok) throw new Error('Backend fetch failed');
 
-        let kpVal = 2.0;
-        let anySuccess = false;
-        try {
-            const kpRes = await fetch(ENDPOINTS.kp);
-            if (kpRes.ok) {
-                const kpData = await kpRes.json();
-                const latest = kpData[kpData.length - 1];
-                kpVal = parseFloat(latest.kp || latest.estimated_kp || 2.0);
-                anySuccess = true;
-            }
-        } catch (e) { console.warn('Kp fetch failed', e); }
+        const data = await res.json();
+        if (!data || data.status === 'error' || data.status === 'unavailable') {
+            throw new Error(data && data.message ? data.message : 'Backend returned unavailable');
+        }
 
-        let xrayFlux = 1e-7;
-        try {
-            const xrayRes = await fetch(ENDPOINTS.xray);
-            if (xrayRes.ok) {
-                const xrayData = await xrayRes.json();
-                const latest = xrayData[xrayData.length - 1];
-                xrayFlux = parseFloat(latest.flux || 1e-7);
-                anySuccess = true;
-            }
-        } catch (e) { console.warn('X-ray fetch failed', e); }
-
-        let windSpeed = 410;
-        let windDensity = 5.2;
-        try {
-            const windRes = await fetch(ENDPOINTS.solarWind);
-            if (windRes.ok) {
-                const windData = await windRes.json();
-                const latest = windData[windData.length - 1];
-                windDensity = parseFloat(latest.proton_density || 5.2);
-                windSpeed = parseFloat(latest.proton_speed || 410);
-                anySuccess = true;
-            }
-        } catch (e) { console.warn('Solar wind plasma fetch failed', e); }
-
-        if (!anySuccess) throw new Error('All NOAA endpoints unreachable');
+        if (data.bz !== undefined) latestObservationalData.bz = parseFloat(data.bz) || 0;
+        if (data.noaaMClassProb !== undefined && data.noaaMClassProb !== null) {
+            latestObservationalData.noaaMClassProb = parseInt(data.noaaMClassProb, 10);
+        }
+        if (data.noaaMaxForecastKp !== undefined && data.noaaMaxForecastKp !== null) {
+            latestObservationalData.noaaMaxForecastKp = parseFloat(data.noaaMaxForecastKp);
+        }
 
         showNoInternetBanner(false);
         updateUI({
-            kp: kpVal,
-            xrayFlux: xrayFlux,
-            solarWindSpeed: windSpeed,
-            solarWindDensity: windDensity
+            kp: parseFloat(data.kp) || 2.0,
+            xrayFlux: Number(data.xrayFlux) || fluxFromFlareString(data.flare || 'B1.00'),
+            solarWindSpeed: parseFloat(data.solarWindSpeed) || 410,
+            solarWindDensity: parseFloat(data.solarWindDensity) || 5.2
         }, isTick);
 
-        setConnectionStatus('live', 'NOAA API: Live | Logging to Sheets');
+        setConnectionStatus('live', 'Backend Live (5s Poll)');
+        return true;
     } catch (error) {
-        console.warn('No internet or NOAA unreachable.', error);
+        console.warn('Backend telemetry fetch failed.', error);
         isOnline = false;
         showNoInternetBanner(true);
         setConnectionStatus('offline', 'No Internet Connection');
+        return false;
     }
 }
 
@@ -799,7 +735,6 @@ function initChart() {
 function updateChartDisplay() {
     if (!weatherChart) return;
 
-    // Always use the last 100 rows from telemetryHistory
     const last100 = telemetryHistory.slice(-LAST_ROWS_LIMIT);
 
     let labels = [];
