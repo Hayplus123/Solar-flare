@@ -11,9 +11,14 @@ const GAS_ALERT_URL = 'https://script.google.com/macros/s/AKfycbys99AC4kvUTWytVr
 // Columns: A=Timestamp, B=Kp, C=Flare, D=X-Ray Flux (W/m²), E=WindSpeed, F=WindDensity, G=Next Predicted Kp, H=Predicted Kp Time (UTC), I=Flare Prob, J=Forecast JSON
 const SHEET_CSV_URL = 'https://docs.google.com/spreadsheets/d/1uVUNHmMixQ4FHuhcjaZVHm2jGaB7an5TQ04h72rzCXA/gviz/tq?tqx=out:csv&sheet=Telemetry_Logs';
 const LAST_ROWS_LIMIT = 100;
+const FAILURE_THRESHOLD = 2;
 
 let isSimulationMode = false;
 let backendWasDown = false;
+let isSyncing = false;
+let isFetching = false;
+let consecutiveBackendFailures = 0;
+
 let weatherChart = null;
 let probSummaryChart = null;
 let kpForecastChart = null;
@@ -305,7 +310,7 @@ function enqueueBackendPayload(payload) {
     localStorage.setItem('solar_offline_queue', JSON.stringify(offlineQueue));
 }
 
-// Direct NOAA fallback when Apps Script fails to fetch info or probabilities
+// Direct NOAA fallback when Apps Script fails repeatedly
 async function fetchDirectNoaaFallback(isTick = false) {
     let kpVal = parseFloat(document.getElementById('current-kp')?.textContent) || 2.0;
     let flux = 1e-7;
@@ -439,7 +444,7 @@ async function fetchDirectNoaaFallback(isTick = false) {
 }
 
 // Pulls history & forecast rows from the Google Sheet CSV
-async function syncFromSheetOnLoad(limit = LAST_ROWS_LIMIT) {
+async function syncFromSheetOnLoad(limit = LAST_ROWS_LIMIT, updateStatus = true) {
     if (!hasInternetConnection()) {
         showNoInternetBanner(true);
         setConnectionStatus('offline', 'No Internet Connection');
@@ -551,9 +556,11 @@ async function syncFromSheetOnLoad(limit = LAST_ROWS_LIMIT) {
         }
 
         showNoInternetBanner(false);
-        setConnectionStatus('live', `Sheet Synced (Last ${Math.min(parsedRows.length, limit)} rows)`);
+        if (updateStatus && !backendWasDown) {
+            setConnectionStatus('live', `Sheet Synced (Last ${Math.min(parsedRows.length, limit)} rows)`);
+        }
 
-        if (offlineQueue.length > 0) {
+        if (offlineQueue.length > 0 && !backendWasDown) {
             await flushOfflineQueue(lastSheetTimestampMs);
         }
         return true;
@@ -566,25 +573,27 @@ async function syncFromSheetOnLoad(limit = LAST_ROWS_LIMIT) {
 
 // Flow: App calls Apps Script -> Apps Script calls API -> logs to Spreadsheet & returns to App -> App syncs Spreadsheet
 async function runSyncCycle() {
-    if (isSimulationMode) return;
+    if (isSimulationMode || isSyncing) return;
+    isSyncing = true;
 
-    if (!hasInternetConnection()) {
-        showNoInternetBanner(true);
-        setConnectionStatus('offline', 'No Internet Connection');
-        if (telemetryHistory.length > 0) updateChartDisplay();
-        return;
-    }
+    try {
+        if (!hasInternetConnection()) {
+            showNoInternetBanner(true);
+            setConnectionStatus('offline', 'No Internet Connection');
+            if (telemetryHistory.length > 0) updateChartDisplay();
+            return;
+        }
 
-    showNoInternetBanner(false);
+        showNoInternetBanner(false);
 
-    // 1. Load existing spreadsheet history for immediate display
-    await syncFromSheetOnLoad(LAST_ROWS_LIMIT);
+        await syncFromSheetOnLoad(LAST_ROWS_LIMIT, true);
 
-    // 2. Call Apps Script (which fetches NOAA API, appends to Spreadsheet, and returns data)
-    const backendOk = await fetchData(false);
-    if (backendOk) {
-        // 3. Re-sync from Spreadsheet so chart/history reflects backend write
-        await syncFromSheetOnLoad(LAST_ROWS_LIMIT);
+        const backendOk = await fetchData(false);
+        if (backendOk) {
+            await syncFromSheetOnLoad(LAST_ROWS_LIMIT, false);
+        }
+    } finally {
+        isSyncing = false;
     }
 }
 
@@ -690,25 +699,29 @@ async function sendTestAlert() {
     }
 }
 
-// Calls Apps Script to fetch telemetry & probabilities; falls back to direct NOAA + queue on failure
+// Calls Apps Script to fetch telemetry & probabilities; falls back only after consecutive failures
 async function fetchData(isTick = false) {
     if (isSimulationMode) {
         loadSimulationData(isTick);
         return true;
     }
 
-    if (!hasInternetConnection()) {
-        showNoInternetBanner(true);
-        setConnectionStatus('offline', 'No Internet Connection');
-        return false;
-    }
-
-    const backendUrl = getBackendUrl();
-    if (!backendUrl) return false;
+    if (isFetching) return false;
+    isFetching = true;
 
     try {
-        setConnectionStatus('loading', 'Calling Apps Script...');
-        const res = await fetch(`${backendUrl}?action=telemetry&log=${isTick ? '1' : '0'}&_=${Date.now()}`, { cache: 'no-store' });
+        if (!hasInternetConnection()) {
+            showNoInternetBanner(true);
+            setConnectionStatus('offline', 'No Internet Connection');
+            return false;
+        }
+
+        const backendUrl = getBackendUrl();
+        if (!backendUrl) return false;
+
+        const res = await fetch(`${backendUrl}?action=telemetry&log=${isTick ? '1' : '0'}&_=${Date.now()}`, {
+            cache: 'no-store'
+        });
         if (!res.ok) throw new Error('Backend HTTP ' + res.status);
 
         const data = await res.json();
@@ -716,16 +729,20 @@ async function fetchData(isTick = false) {
             throw new Error(data && data.message ? data.message : 'Backend error');
         }
 
-        const missingProbOrInfo =
-            data.kp === undefined ||
-            data.kp === null ||
-            data.flare === undefined ||
-            data.flare === null ||
-            (data.noaaMClassProb === null && !data.flareProb);
+        const missingCoreInfo =
+            (data.kp === undefined || data.kp === null) &&
+            (data.flare === undefined || data.flare === null);
 
-        if (backendWasDown) {
-            backendWasDown = false;
-            showNotification('Apps Script recovered — syncing queued updates...', 'success');
+        if (missingCoreInfo) {
+            throw new Error('Backend returned empty core telemetry');
+        }
+
+        const recovered = backendWasDown || consecutiveBackendFailures > 0;
+        consecutiveBackendFailures = 0;
+        backendWasDown = false;
+
+        if (recovered) {
+            showNotification('Apps Script synced — connection healthy.', 'success');
             if (offlineQueue.length > 0) {
                 await flushOfflineQueue(lastSheetTimestampMs);
             }
@@ -764,30 +781,30 @@ async function fetchData(isTick = false) {
             solarWindDensity: parseFloat(data.solarWindDensity) || 5.2
         }, isTick);
 
-        if (missingProbOrInfo) {
-            showNotification('Apps Script returned incomplete data — supplemented from NOAA.', 'warn');
-            await fetchDirectNoaaFallback(false);
-        }
-
         setConnectionStatus('live', 'Backend Live (5s Poll)');
         return true;
     } catch (error) {
-        console.warn('Apps Script fetch failed — self-updating & queuing for sync:', error);
+        consecutiveBackendFailures++;
+        console.warn(`Apps Script check #${consecutiveBackendFailures} failed:`, error);
+
         if (!hasInternetConnection()) {
             showNoInternetBanner(true);
             setConnectionStatus('offline', 'No Internet Connection');
             return false;
         }
 
-        if (!backendWasDown) {
-            backendWasDown = true;
-            showNotification('Apps Script fetch failed — updating locally and queueing sync until recovery.', 'warn');
+        if (consecutiveBackendFailures >= FAILURE_THRESHOLD) {
+            if (!backendWasDown) {
+                backendWasDown = true;
+                showNotification('Apps Script failed repeatedly — updating locally and queueing sync.', 'warn');
+            }
+            showNoInternetBanner(false);
+            setConnectionStatus('sim', 'Apps Script Fallback — Will Sync');
+            await fetchDirectNoaaFallback(isTick);
         }
-
-        showNoInternetBanner(false);
-        setConnectionStatus('sim', 'Apps Script Fallback — Will Sync');
-        await fetchDirectNoaaFallback(isTick);
         return false;
+    } finally {
+        isFetching = false;
     }
 }
 
