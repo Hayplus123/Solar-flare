@@ -271,7 +271,6 @@ async function syncFromSheetOnLoad(limit = LAST_ROWS_LIMIT) {
             .filter(line => line.trim().length > 0)
             .map(parseCsvRow);
 
-        // Columns: r[0]=Timestamp, r[1]=Kp, r[2]=Flare, r[3]=X-Ray Flux (W/m²), r[4]=WindSpeed, r[5]=WindDensity, r[6]=Next Predicted Kp, r[7]=Predicted Kp Time (UTC), r[8]=Flare Prob, r[9]=Forecast JSON
         const parsedRows = rows.slice(1)
             .filter(r => r.length >= 4 && r[0] && r[1] !== undefined)
             .map(r => {
@@ -388,13 +387,11 @@ async function runSyncCycle() {
 
     showNoInternetBanner(false);
 
-    // Primary: fetch everything from spreadsheet
     const sheetOk = await syncFromSheetOnLoad(LAST_ROWS_LIMIT);
     if (sheetOk) {
         return;
     }
 
-    // Fallback when spreadsheet connection fails: call backend function
     await fetchData(true);
 }
 
