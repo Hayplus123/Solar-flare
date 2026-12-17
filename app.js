@@ -9,14 +9,16 @@ const ENDPOINTS = {
 };
 
 const GAS_ALERT_URL = 'https://script.google.com/macros/s/AKfycbys99AC4kvUTWytVrMur4mPFBqxnd2r4tpYPLi7TbOcxscCdccETYKq8JJCUa8USHtr/exec';
+// Columns: A=Timestamp, B=Kp, C=Flare, D=X-Ray Flux (W/m²), E=WindSpeed, F=WindDensity
 const SHEET_CSV_URL = 'https://docs.google.com/spreadsheets/d/1uVUNHmMixQ4FHuhcjaZVHm2jGaB7an5TQ04h72rzCXA/gviz/tq?tqx=out:csv&sheet=Telemetry_Logs';
+const LAST_ROWS_LIMIT = 100;
 
 let isSimulationMode = false;
 let weatherChart = null;
 let currentChartType = 'kp';      // 'kp' or 'flare'
 let currentTimeRange = '30m';     // '30m' or '24h'
 
-// Rolling history buffer & Offline Queue
+// Rolling history buffer (holds up to the last 100 rows from the sheet) & Offline Queue
 let telemetryHistory = [];
 let offlineQueue = [];
 let isOnline = navigator.onLine;
@@ -41,7 +43,7 @@ let previousFlareScore = null;
 if (savedVersion === STORAGE_VERSION && savedDate === todayUtcStr) {
     try {
         const savedHistory = localStorage.getItem('solar_history');
-        if (savedHistory) telemetryHistory = JSON.parse(savedHistory);
+        if (savedHistory) telemetryHistory = JSON.parse(savedHistory).slice(-LAST_ROWS_LIMIT);
 
         const savedKp = localStorage.getItem('solar_prev_kp');
         if (savedKp !== null) previousKp = parseFloat(savedKp);
@@ -77,7 +79,7 @@ document.addEventListener('DOMContentLoaded', () => {
         updateUI({ kp: 2.0, xrayFlux: 1e-7, solarWindSpeed: 410, solarWindDensity: 5.2 }, false);
     }
 
-    // On Logon: Run full fallback sync cycle (loads last 100 from Sheet -> or falls back to NOAA -> or shows No Internet banner)
+    // On Logon: Pull last 100 rows from Sheet -> or fallback to NOAA -> or show No Internet banner
     runSyncCycle();
 
     // Precision 5-Second Aligned Ticker (Fires on seconds ending in 0 or 5)
@@ -134,7 +136,6 @@ document.addEventListener('DOMContentLoaded', () => {
     });
 });
 
-// Listen for browser online/offline events automatically
 window.addEventListener('online', () => runSyncCycle());
 window.addEventListener('offline', () => {
     isOnline = false;
@@ -142,7 +143,6 @@ window.addEventListener('offline', () => {
     setConnectionStatus('offline', 'No Internet Connection');
 });
 
-// --- BANNER & STATUS HELPERS ---
 function showNoInternetBanner(show) {
     const banner = document.getElementById('no-internet-banner');
     if (banner) {
@@ -163,7 +163,6 @@ function setConnectionStatus(status, text) {
     if (label) label.textContent = text;
 }
 
-// Live UTC Clock
 function initClock() {
     setInterval(() => {
         const clockEl = document.getElementById('utc-clock');
@@ -174,7 +173,6 @@ function initClock() {
     }, 1000);
 }
 
-// Email & Sheets Integration Setup
 function initEmailIntegration() {
     let savedUrl = localStorage.getItem('solar_gas_url');
     if (!savedUrl) {
@@ -210,8 +208,8 @@ function fluxFromFlareString(flareStr) {
     }
 }
 
-// --- 1. LOGON & HEARTBEAT: Pull last 100 updates from Google Sheets CSV ---
-async function syncFromSheetOnLoad(limit = 100) {
+// --- 1. PULL THE LAST 100 ROWS FROM GOOGLE SHEETS & UPDATE THE CHART ---
+async function syncFromSheetOnLoad(limit = LAST_ROWS_LIMIT) {
     try {
         const response = await fetch(SHEET_CSV_URL, { cache: 'no-store' });
         if (!response.ok) throw new Error('Sheet CSV unreachable');
@@ -222,8 +220,10 @@ async function syncFromSheetOnLoad(limit = 100) {
             .split('\n')
             .map(row => row.split(',').map(cell => cell.replace(/^"|"$/g, '').trim()));
 
+        // Parse all valid rows (skip header row 0)
+        // Columns: r[0]=Timestamp, r[1]=Kp, r[2]=Flare, r[3]=X-Ray Flux (W/m²), r[4]=WindSpeed, r[5]=WindDensity
         const parsedRows = rows.slice(1)
-            .filter(r => r.length >= 3 && r[0] && r[1] !== undefined)
+            .filter(r => r.length >= 4 && r[0] && r[1] !== undefined)
             .map(r => {
                 const rawTime = r[0];
                 const d = new Date(rawTime);
@@ -234,7 +234,12 @@ async function syncFromSheetOnLoad(limit = 100) {
 
                 const kp = parseFloat(r[1]);
                 const flareStr = r[2] || 'B7.49';
-                const flux = fluxFromFlareString(flareStr);
+                const parsedFlux = parseFloat(r[3]);
+                const flux = !isNaN(parsedFlux) && parsedFlux > 0
+                    ? parsedFlux
+                    : fluxFromFlareString(flareStr);
+                const windSpeed = parseFloat(r[4]) || 410;
+                const windDensity = parseFloat(r[5]) || 5.2;
 
                 return {
                     timestampMs,
@@ -242,31 +247,34 @@ async function syncFromSheetOnLoad(limit = 100) {
                     kp,
                     flux,
                     flareScore: getFlareScore(flux),
-                    flareStr
+                    flareStr,
+                    windSpeed,
+                    windDensity
                 };
             })
             .filter(item => item.time !== '00:00:00' && !isNaN(item.kp) && item.kp >= 0 && item.kp <= 9.0);
 
         if (parsedRows.length > 0) {
-            const recentRows = parsedRows.slice(-limit);
-            telemetryHistory = recentRows;
-            lastSheetTimestampMs = Math.max(...recentRows.map(r => r.timestampMs).filter(t => t > 0), 0);
+            // Take the LAST `limit` (100) rows — from the end of the sheet, or all available if fewer than 100
+            const lastRows = parsedRows.slice(-limit);
+            telemetryHistory = lastRows;
+            lastSheetTimestampMs = Math.max(...lastRows.map(r => r.timestampMs).filter(t => t > 0), 0);
 
             localStorage.setItem('solar_history', JSON.stringify(telemetryHistory));
             updateChartDisplay();
 
-            const latest = recentRows[recentRows.length - 1];
+            const latest = lastRows[lastRows.length - 1];
             updateUI({
                 kp: latest.kp,
                 xrayFlux: latest.flux,
-                solarWindSpeed: 410,
-                solarWindDensity: 5.2
+                solarWindSpeed: latest.windSpeed,
+                solarWindDensity: latest.windDensity
             }, false);
         }
 
         isOnline = true;
         showNoInternetBanner(false);
-        setConnectionStatus('live', 'Sheet Synced: Live');
+        setConnectionStatus('live', `Sheet Synced (Last ${Math.min(parsedRows.length, limit)} rows)`);
 
         if (offlineQueue.length > 0) {
             await flushOfflineQueue(lastSheetTimestampMs);
@@ -283,14 +291,14 @@ async function syncFromSheetOnLoad(limit = 100) {
 async function runSyncCycle() {
     if (isSimulationMode) return;
 
-    // Step A: Try Google Sheet first
-    const sheetOk = await syncFromSheetOnLoad(100);
+    // Step A: Try Google Sheet first (updates chart with last 100 rows)
+    const sheetOk = await syncFromSheetOnLoad(LAST_ROWS_LIMIT);
     if (sheetOk) {
         await fetchData(false);
         return;
     }
 
-    // Step B: Sheet failed -> Fetch directly from NOAA
+    // Step B: Sheet failed -> Fetch directly from NOAA on its own
     try {
         const res = await fetch(ENDPOINTS.kp, { cache: 'no-store' });
         if (!res.ok) throw new Error('NOAA unreachable');
@@ -341,7 +349,7 @@ async function flushOfflineQueue(sheetLastMs = 0) {
 }
 
 // Webhook & Google Sheets Logger with Offline Fallback Queue
-async function sendWebhookAlert(kpVal, flareVal, windSpeed, windDensity, isAlertTrigger = false) {
+async function sendWebhookAlert(kpVal, flareVal, xrayFlux, windSpeed, windDensity, isAlertTrigger = false) {
     const isMOrAbove = flareVal.startsWith('M') || flareVal.startsWith('X');
     if (isAlertTrigger && kpVal < 4.0 && !isMOrAbove) return;
 
@@ -352,6 +360,7 @@ async function sendWebhookAlert(kpVal, flareVal, windSpeed, windDensity, isAlert
         time: new Date().toISOString(),
         kp: kpVal.toFixed(2),
         flare: flareVal,
+        xrayFlux: Number(xrayFlux).toExponential(2),
         solarWindSpeed: Math.round(windSpeed),
         solarWindDensity: windDensity,
         isAlert: isAlertTrigger
@@ -380,10 +389,14 @@ async function sendTestAlert() {
 
     const kpEl = document.getElementById('current-kp');
     const flareEl = document.getElementById('current-flare');
+    const flareTimeEl = document.getElementById('flare-time');
     const windSpeedEl = document.getElementById('solar-wind-speed');
 
     const kpVal = kpEl ? parseFloat(kpEl.textContent) : 2.0;
     const flareText = flareEl ? flareEl.textContent : 'C1.00';
+    const xrayFlux = flareTimeEl
+        ? flareTimeEl.textContent.replace('Flux:', '').replace('W/m²', '').trim()
+        : '1.00e-7';
     const windSpeed = windSpeedEl ? parseFloat(windSpeedEl.textContent) : 410;
     const windDensity = 5.2;
 
@@ -397,6 +410,7 @@ async function sendTestAlert() {
         time: new Date().toISOString(),
         kp: kpVal.toFixed(2),
         flare: flareText,
+        xrayFlux: xrayFlux,
         solarWindSpeed: Math.round(windSpeed),
         solarWindDensity: windDensity,
         isAlert: true
@@ -644,7 +658,7 @@ function evaluateSoundTriggers(currentKp, currentFlux, windSpeed, windDensity) {
     localStorage.setItem('solar_prev_kp', previousKp);
     localStorage.setItem('solar_prev_flare', previousFlareScore);
 
-    sendWebhookAlert(currentKp, detailedFlare, windSpeed, windDensity, isAlertTrigger);
+    sendWebhookAlert(currentKp, detailedFlare, currentFlux, windSpeed, windDensity, isAlertTrigger);
 }
 
 function updateUI(data, isTick = true) {
@@ -658,8 +672,17 @@ function updateUI(data, isTick = true) {
     if (isTick) {
         evaluateSoundTriggers(currentKp, flux, windSpeed, windDensity);
         const nowStr = new Date().toISOString().slice(11, 19);
-        telemetryHistory.push({ time: nowStr, kp: currentKp, flux: flux, flareScore: flareScore, flareStr: flareStr });
-        if (telemetryHistory.length > 360) telemetryHistory.shift();
+        telemetryHistory.push({
+            timestampMs: Date.now(),
+            time: nowStr,
+            kp: currentKp,
+            flux: flux,
+            flareScore: flareScore,
+            flareStr: flareStr,
+            windSpeed: windSpeed,
+            windDensity: windDensity
+        });
+        if (telemetryHistory.length > LAST_ROWS_LIMIT) telemetryHistory.shift();
 
         localStorage.setItem('solar_history', JSON.stringify(telemetryHistory));
         localStorage.setItem('solar_date', new Date().toISOString().slice(0, 10));
@@ -776,29 +799,32 @@ function initChart() {
 function updateChartDisplay() {
     if (!weatherChart) return;
 
+    // Always use the last 100 rows from telemetryHistory
+    const last100 = telemetryHistory.slice(-LAST_ROWS_LIMIT);
+
     let labels = [];
     let dataPoints = [];
 
     if (currentTimeRange === '30m') {
-        if (telemetryHistory.length === 0) {
+        if (last100.length === 0) {
             labels = ['Now'];
             dataPoints = [2.00];
         } else {
-            labels = telemetryHistory.map(item => item.time);
-            dataPoints = telemetryHistory.map(item => currentChartType === 'kp' ? (Number(item.kp) || 0) : (Number(item.flareScore) || 0));
+            labels = last100.map(item => item.time);
+            dataPoints = last100.map(item => currentChartType === 'kp' ? (Number(item.kp) || 0) : (Number(item.flareScore) || 0));
         }
     } else {
-        if (telemetryHistory.length > 0) {
-            const step = Math.max(1, Math.floor(telemetryHistory.length / 7));
+        if (last100.length > 0) {
+            const step = Math.max(1, Math.floor(last100.length / 7));
             const sampled = [];
             const sampleLabels = [];
-            for (let i = 0; i < telemetryHistory.length; i += step) {
-                sampled.push(telemetryHistory[i]);
-                sampleLabels.push(telemetryHistory[i].time);
+            for (let i = 0; i < last100.length; i += step) {
+                sampled.push(last100[i]);
+                sampleLabels.push(last100[i].time);
             }
-            if (sampled[sampled.length - 1] !== telemetryHistory[telemetryHistory.length - 1]) {
-                sampled.push(telemetryHistory[telemetryHistory.length - 1]);
-                sampleLabels.push(telemetryHistory[telemetryHistory.length - 1].time);
+            if (sampled[sampled.length - 1] !== last100[last100.length - 1]) {
+                sampled.push(last100[last100.length - 1]);
+                sampleLabels.push(last100[last100.length - 1].time);
             }
             labels = sampleLabels;
             dataPoints = sampled.map(item => currentChartType === 'kp' ? (Number(item.kp) || 0) : (Number(item.flareScore) || 0));
