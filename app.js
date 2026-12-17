@@ -18,6 +18,8 @@ let backendWasDown = false;
 let isSyncing = false;
 let isFetching = false;
 let consecutiveBackendFailures = 0;
+let plannedFallbackActive = false;
+let plannedStepIndex = 0;
 
 let weatherChart = null;
 let probSummaryChart = null;
@@ -43,6 +45,16 @@ let latestObservationalData = {
     flareProbText: ''
 };
 
+let plannedAnchorState = {
+    kp: 2.33,
+    flux: 4.5e-7,
+    windSpeed: 435,
+    windDensity: 6.1,
+    bz: -3.5,
+    kpProb: 28,
+    flareProb: 18
+};
+
 // --- DAILY PERSISTENCE & LOCAL STORAGE INITIALIZATION (Cache Buster v2) ---
 const STORAGE_VERSION = 'v2_clean';
 const savedVersion = localStorage.getItem('solar_storage_version');
@@ -65,6 +77,17 @@ if (savedVersion === STORAGE_VERSION && savedDate === todayUtcStr) {
 
         const savedQueue = localStorage.getItem('solar_offline_queue');
         if (savedQueue) offlineQueue = JSON.parse(savedQueue);
+
+        const savedPlanned = localStorage.getItem('solar_planned_snapshot');
+        if (savedPlanned) {
+            const parsedPlanned = JSON.parse(savedPlanned);
+            if (parsedPlanned && parsedPlanned.state) {
+                plannedAnchorState = { ...plannedAnchorState, ...parsedPlanned.state };
+            }
+            if (typeof parsedPlanned.step === 'number') {
+                plannedStepIndex = parsedPlanned.step;
+            }
+        }
     } catch (e) {
         console.warn('Error loading local storage:', e);
     }
@@ -73,6 +96,7 @@ if (savedVersion === STORAGE_VERSION && savedDate === todayUtcStr) {
     localStorage.removeItem('solar_prev_kp');
     localStorage.removeItem('solar_prev_flare');
     localStorage.removeItem('solar_offline_queue');
+    localStorage.removeItem('solar_planned_snapshot');
     localStorage.setItem('solar_storage_version', STORAGE_VERSION);
     localStorage.setItem('solar_date', todayUtcStr);
     telemetryHistory = [];
@@ -117,27 +141,42 @@ document.addEventListener('DOMContentLoaded', () => {
 
     if (telemetryHistory.length > 0) {
         updateChartDisplay();
+        const lastItem = telemetryHistory[telemetryHistory.length - 1];
+        plannedAnchorState.kp = Number(lastItem.kp) || plannedAnchorState.kp;
+        plannedAnchorState.flux = Number(lastItem.flux) || plannedAnchorState.flux;
+        plannedAnchorState.windSpeed = Number(lastItem.windSpeed) || plannedAnchorState.windSpeed;
+        plannedAnchorState.windDensity = Number(lastItem.windDensity) || plannedAnchorState.windDensity;
     } else {
-        updateUI({ kp: 2.0, xrayFlux: 1e-7, solarWindSpeed: 410, solarWindDensity: 5.2 }, false);
+        updateUI({
+            kp: plannedAnchorState.kp,
+            xrayFlux: plannedAnchorState.flux,
+            solarWindSpeed: plannedAnchorState.windSpeed,
+            solarWindDensity: plannedAnchorState.windDensity
+        }, false);
     }
 
     if (!hasInternetConnection()) {
         showNoInternetBanner(true);
-        setConnectionStatus('offline', 'No Internet Connection');
+        setConnectionStatus('offline', 'No Internet Connection — Planned Mode');
+        activateAndSavePlannedSnapshot(false, true);
     } else {
         showNoInternetBanner(false);
     }
 
     runSyncCycle();
 
-    // Precision 5-Second Aligned Ticker: calls Apps Script backend
+    // Precision 5-Second Aligned Ticker: calls backend or advances planned fallback every 5s
     let lastFetchedSecond = -1;
     setInterval(() => {
         const now = new Date();
         const sec = now.getSeconds();
         if (sec % 5 === 0 && sec !== lastFetchedSecond) {
             lastFetchedSecond = sec;
-            fetchData(true);
+            if (!hasInternetConnection() || plannedFallbackActive) {
+                stepPlannedFallback(true);
+            } else {
+                fetchData(true);
+            }
         }
     }, 1000);
 
@@ -186,14 +225,15 @@ document.addEventListener('DOMContentLoaded', () => {
 window.addEventListener('online', () => {
     showNoInternetBanner(false);
     setConnectionStatus('live', 'Online — Syncing...');
-    showNotification('Internet connection restored. Syncing via Apps Script...', 'info');
+    showNotification('Connection restored — attempting to sync queued telemetry...', 'info');
     runSyncCycle();
 });
 
 window.addEventListener('offline', () => {
     showNoInternetBanner(true);
-    setConnectionStatus('offline', 'No Internet Connection');
-    showNotification('No internet connection. Showing cached data.', 'error');
+    setConnectionStatus('offline', 'No Internet Connection — Planned Mode');
+    activateAndSavePlannedSnapshot(false, true);
+    showNotification('Connection lost — following planned telemetry & probability curve.', 'warn');
 });
 
 function showNoInternetBanner(show) {
@@ -310,12 +350,121 @@ function enqueueBackendPayload(payload) {
     localStorage.setItem('solar_offline_queue', JSON.stringify(offlineQueue));
 }
 
-// Direct NOAA fallback when Apps Script fails repeatedly
+function savePlannedSnapshot(stateObj, stepIdx, probsObj) {
+    try {
+        localStorage.setItem('solar_planned_snapshot', JSON.stringify({
+            savedAt: new Date().toISOString(),
+            step: stepIdx,
+            state: stateObj,
+            probabilities: probsObj || null
+        }));
+    } catch (e) {
+        console.warn('Failed to save planned snapshot:', e);
+    }
+}
+
+function buildPlannedForecastSlots(baseKp) {
+    const nowMs = Date.now();
+    const offsets = [0, 3, 6, 9, 12, 15, 18, 21, 24];
+    return offsets.map((hrs, idx) => {
+        const wave = Math.sin((plannedStepIndex + idx) * 0.55) * 0.65;
+        const slotKp = Math.max(0.33, Math.min(8.67, Number((baseKp + wave).toFixed(2))));
+        const d = new Date(nowMs + hrs * 3600 * 1000);
+        return {
+            timeTag: d.toISOString().replace('T', ' ').slice(0, 16),
+            timestampMs: d.getTime(),
+            kp: slotKp,
+            kind: hrs === 0 ? 'observed' : 'predicted'
+        };
+    });
+}
+
+// Activates planned mode immediately on initial login failure or mid-session connection loss
+function activateAndSavePlannedSnapshot(isTick = false, notify = true) {
+    const firstActivation = !plannedFallbackActive;
+    plannedFallbackActive = true;
+
+    const currentKp = parseFloat(document.getElementById('current-kp')?.textContent);
+    const currentWind = parseFloat(document.getElementById('solar-wind-speed')?.textContent);
+
+    if (!isNaN(currentKp) && currentKp > 0) plannedAnchorState.kp = currentKp;
+    if (!isNaN(currentWind) && currentWind > 0) plannedAnchorState.windSpeed = currentWind;
+
+    const sample = computePlannedSample(plannedStepIndex);
+    latestObservationalData.bz = sample.bz;
+    latestObservationalData.noaaMClassProb = sample.flareProb;
+    latestObservationalData.noaaMaxForecastKp = sample.maxForecastKp;
+    latestObservationalData.nextPredictedKp = sample.nextKp.toFixed(2);
+    latestObservationalData.nextPredictedTime = 'Planned +3h';
+    latestObservationalData.flareProbText = `M:${sample.flareProb}% (Planned)`;
+    kpForecastSlots = buildPlannedForecastSlots(sample.kp);
+
+    const probs = calculateProbabilities(sample.windSpeed, sample.windDensity, sample.flux, sample.kp);
+    savePlannedSnapshot(sample, plannedStepIndex, probs);
+
+    updateUI({
+        kp: sample.kp,
+        xrayFlux: sample.flux,
+        solarWindSpeed: sample.windSpeed,
+        solarWindDensity: sample.windDensity
+    }, isTick);
+
+    const flareStr = calculateDetailedFlare(sample.flux);
+    enqueueBackendPayload(buildPayloadFromCurrent(sample.kp, flareStr, sample.flux, sample.windSpeed, sample.windDensity, false));
+
+    setConnectionStatus(
+        hasInternetConnection() ? 'sim' : 'offline',
+        'Planned Fallback Active (5s)'
+    );
+
+    if (notify && firstActivation) {
+        showNotification(
+            'All connections unavailable — saved initial probabilities & following planned 5s curve.',
+            'warn'
+        );
+    }
+}
+
+function computePlannedSample(step) {
+    const phase = step * 0.25;
+    const kpWave = Math.sin(phase) * 0.85 + Math.cos(phase * 0.5) * 0.35;
+    const kp = Math.max(0.67, Math.min(8.33, Number((plannedAnchorState.kp + kpWave).toFixed(2))));
+
+    const windSpeed = Math.round(Math.max(320, Math.min(780, plannedAnchorState.windSpeed + Math.sin(phase * 0.7) * 45)));
+    const windDensity = Number(Math.max(1.5, Math.min(18.0, plannedAnchorState.windDensity + Math.cos(phase * 0.6) * 1.8)).toFixed(1));
+    const bz = Number((Math.sin(phase * 0.8) * 9.5 - 2.0).toFixed(1));
+
+    const fluxFactor = Math.pow(10, Math.sin(phase * 0.45) * 0.65);
+    const flux = Math.max(5e-8, Math.min(8e-5, plannedAnchorState.flux * fluxFactor));
+
+    const nextKp = Math.max(1.0, Math.min(8.5, Number((kp + Math.cos(phase) * 0.5).toFixed(2))));
+    const maxForecastKp = Math.max(kp, nextKp, Number((kp + 0.67).toFixed(2)));
+    const flareProb = Math.max(5, Math.min(95, Math.round(plannedAnchorState.flareProb + Math.sin(phase * 0.5) * 14)));
+
+    return {
+        kp,
+        flux,
+        windSpeed,
+        windDensity,
+        bz,
+        nextKp,
+        maxForecastKp,
+        flareProb
+    };
+}
+
+// Advances planned Kp, solar wind, flare/X-ray, and probabilities every 5 seconds
+function stepPlannedFallback(isTick = true) {
+    plannedStepIndex += 1;
+    activateAndSavePlannedSnapshot(isTick, false);
+}
+
+// Direct NOAA fallback when Apps Script & Sheet fail but direct public endpoints are reachable
 async function fetchDirectNoaaFallback(isTick = false) {
-    let kpVal = parseFloat(document.getElementById('current-kp')?.textContent) || 2.0;
-    let flux = 1e-7;
-    let windSpeed = parseFloat(document.getElementById('solar-wind-speed')?.textContent) || 410;
-    let windDensity = 5.2;
+    let kpVal = plannedAnchorState.kp;
+    let flux = plannedAnchorState.flux;
+    let windSpeed = plannedAnchorState.windSpeed;
+    let windDensity = plannedAnchorState.windDensity;
     let anyFetched = false;
 
     try {
@@ -431,6 +580,15 @@ async function fetchDirectNoaaFallback(isTick = false) {
     } catch (e) { console.warn('Direct NOAA flare prob fallback error:', e); }
 
     if (anyFetched) {
+        plannedFallbackActive = false;
+        plannedAnchorState = {
+            ...plannedAnchorState,
+            kp: kpVal,
+            flux,
+            windSpeed,
+            windDensity
+        };
+
         updateUI({
             kp: kpVal,
             xrayFlux: flux,
@@ -440,14 +598,20 @@ async function fetchDirectNoaaFallback(isTick = false) {
 
         const flareStr = calculateDetailedFlare(flux);
         enqueueBackendPayload(buildPayloadFromCurrent(kpVal, flareStr, flux, windSpeed, windDensity, false));
+        return true;
     }
+
+    // All connections failed -> use planned fallback & save snapshot
+    activateAndSavePlannedSnapshot(isTick, true);
+    return false;
 }
 
 // Pulls history & forecast rows from the Google Sheet CSV
 async function syncFromSheetOnLoad(limit = LAST_ROWS_LIMIT, updateStatus = true) {
     if (!hasInternetConnection()) {
         showNoInternetBanner(true);
-        setConnectionStatus('offline', 'No Internet Connection');
+        setConnectionStatus('offline', 'No Internet Connection — Planned Mode');
+        activateAndSavePlannedSnapshot(false, true);
         return false;
     }
 
@@ -524,6 +688,14 @@ async function syncFromSheetOnLoad(limit = LAST_ROWS_LIMIT, updateStatus = true)
             latestObservationalData.nextPredictedTime = latest.nextPredictedTime;
             latestObservationalData.flareProbText = latest.flareProbText;
 
+            plannedAnchorState = {
+                ...plannedAnchorState,
+                kp: latest.kp,
+                flux: latest.flux,
+                windSpeed: latest.windSpeed,
+                windDensity: latest.windDensity
+            };
+
             if (latest.extra) {
                 if (latest.extra.bz !== undefined) latestObservationalData.bz = parseFloat(latest.extra.bz) || 0;
                 if (latest.extra.noaaMClassProb !== undefined && latest.extra.noaaMClassProb !== null) {
@@ -556,7 +728,7 @@ async function syncFromSheetOnLoad(limit = LAST_ROWS_LIMIT, updateStatus = true)
         }
 
         showNoInternetBanner(false);
-        if (updateStatus && !backendWasDown) {
+        if (updateStatus && !backendWasDown && !plannedFallbackActive) {
             setConnectionStatus('live', `Sheet Synced (Last ${Math.min(parsedRows.length, limit)} rows)`);
         }
 
@@ -579,18 +751,20 @@ async function runSyncCycle() {
     try {
         if (!hasInternetConnection()) {
             showNoInternetBanner(true);
-            setConnectionStatus('offline', 'No Internet Connection');
-            if (telemetryHistory.length > 0) updateChartDisplay();
+            setConnectionStatus('offline', 'No Internet Connection — Planned Mode');
+            activateAndSavePlannedSnapshot(false, true);
             return;
         }
 
         showNoInternetBanner(false);
 
-        await syncFromSheetOnLoad(LAST_ROWS_LIMIT, true);
-
+        const sheetOk = await syncFromSheetOnLoad(LAST_ROWS_LIMIT, true);
         const backendOk = await fetchData(false);
+
         if (backendOk) {
             await syncFromSheetOnLoad(LAST_ROWS_LIMIT, false);
+        } else if (!sheetOk) {
+            await fetchDirectNoaaFallback(false);
         }
     } finally {
         isSyncing = false;
@@ -628,7 +802,7 @@ async function flushOfflineQueue(sheetLastMs = 0) {
     }
 
     if (syncedCount > 0) {
-        showNotification(`Apps Script back online — synced ${syncedCount} queued update(s).`, 'success');
+        showNotification(`Backend back online — synced ${syncedCount} queued update(s).`, 'success');
     }
 }
 
@@ -712,7 +886,8 @@ async function fetchData(isTick = false) {
     try {
         if (!hasInternetConnection()) {
             showNoInternetBanner(true);
-            setConnectionStatus('offline', 'No Internet Connection');
+            setConnectionStatus('offline', 'No Internet Connection — Planned Mode');
+            activateAndSavePlannedSnapshot(isTick, true);
             return false;
         }
 
@@ -737,12 +912,13 @@ async function fetchData(isTick = false) {
             throw new Error('Backend returned empty core telemetry');
         }
 
-        const recovered = backendWasDown || consecutiveBackendFailures > 0;
+        const recovered = backendWasDown || plannedFallbackActive || consecutiveBackendFailures > 0;
         consecutiveBackendFailures = 0;
         backendWasDown = false;
+        plannedFallbackActive = false;
 
         if (recovered) {
-            showNotification('Apps Script synced — connection healthy.', 'success');
+            showNotification('Connection synced — live telemetry restored.', 'success');
             if (offlineQueue.length > 0) {
                 await flushOfflineQueue(lastSheetTimestampMs);
             }
@@ -773,12 +949,25 @@ async function fetchData(isTick = false) {
                 .filter(slot => slot.timestampMs > 0);
         }
 
+        const kpVal = parseFloat(data.kp) || 2.0;
+        const fluxVal = Number(data.xrayFlux) || fluxFromFlareString(data.flare || 'B1.00');
+        const windSpeedVal = parseFloat(data.solarWindSpeed) || 410;
+        const windDensityVal = parseFloat(data.solarWindDensity) || 5.2;
+
+        plannedAnchorState = {
+            ...plannedAnchorState,
+            kp: kpVal,
+            flux: fluxVal,
+            windSpeed: windSpeedVal,
+            windDensity: windDensityVal
+        };
+
         showNoInternetBanner(false);
         updateUI({
-            kp: parseFloat(data.kp) || 2.0,
-            xrayFlux: Number(data.xrayFlux) || fluxFromFlareString(data.flare || 'B1.00'),
-            solarWindSpeed: parseFloat(data.solarWindSpeed) || 410,
-            solarWindDensity: parseFloat(data.solarWindDensity) || 5.2
+            kp: kpVal,
+            xrayFlux: fluxVal,
+            solarWindSpeed: windSpeedVal,
+            solarWindDensity: windDensityVal
         }, isTick);
 
         setConnectionStatus('live', 'Backend Live (5s Poll)');
@@ -789,18 +978,19 @@ async function fetchData(isTick = false) {
 
         if (!hasInternetConnection()) {
             showNoInternetBanner(true);
-            setConnectionStatus('offline', 'No Internet Connection');
+            setConnectionStatus('offline', 'No Internet Connection — Planned Mode');
+            activateAndSavePlannedSnapshot(isTick, true);
             return false;
         }
 
         if (consecutiveBackendFailures >= FAILURE_THRESHOLD) {
-            if (!backendWasDown) {
-                backendWasDown = true;
-                showNotification('Apps Script failed repeatedly — updating locally and queueing sync.', 'warn');
+            backendWasDown = true;
+            const noaaOk = await fetchDirectNoaaFallback(isTick);
+            if (!noaaOk) {
+                activateAndSavePlannedSnapshot(isTick, true);
+            } else {
+                setConnectionStatus('sim', 'NOAA Fallback — Queued for Sync');
             }
-            showNoInternetBanner(false);
-            setConnectionStatus('sim', 'Apps Script Fallback — Will Sync');
-            await fetchDirectNoaaFallback(isTick);
         }
         return false;
     } finally {
@@ -818,6 +1008,8 @@ function toggleSimulationMode() {
         loadSimulationData(false);
     } else {
         if (btn) btn.innerHTML = '<i class="fa-solid fa-sliders"></i> Simulation Mode';
+        plannedFallbackActive = false;
+        consecutiveBackendFailures = 0;
         runSyncCycle();
     }
 }
