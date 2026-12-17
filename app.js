@@ -1,20 +1,31 @@
+const ENDPOINTS = {
+    kp: 'https://services.swpc.noaa.gov/json/planetary_k_index_1m.json',
+    xray: 'https://services.swpc.noaa.gov/json/goes/primary/xrays-6-hour.json',
+    solarWind: 'https://services.swpc.noaa.gov/json/rtsw/rtsw_wind_1m.json',
+    imf: 'https://services.swpc.noaa.gov/json/rtsw/rtsw_mag_1m.json',
+    noaa3DayKp: 'https://services.swpc.noaa.gov/products/noaa-planetary-k-index-forecast.json',
+    noaaFlareProb: 'https://services.swpc.noaa.gov/json/solar_probabilities.json'
+};
+
 const GAS_ALERT_URL = 'https://script.google.com/macros/s/AKfycbys99AC4kvUTWytVrMur4mPFBqxnd2r4tpYPLi7TbOcxscCdccETYKq8JJCUa8USHtr/exec';
 // Columns: A=Timestamp, B=Kp, C=Flare, D=X-Ray Flux (W/m²), E=WindSpeed, F=WindDensity, G=Next Predicted Kp, H=Predicted Kp Time (UTC), I=Flare Prob, J=Forecast JSON
 const SHEET_CSV_URL = 'https://docs.google.com/spreadsheets/d/1uVUNHmMixQ4FHuhcjaZVHm2jGaB7an5TQ04h72rzCXA/gviz/tq?tqx=out:csv&sheet=Telemetry_Logs';
 const LAST_ROWS_LIMIT = 100;
 
 let isSimulationMode = false;
+let backendWasDown = false;
 let weatherChart = null;
 let kpForecastChart = null;
 let flareForecastChart = null;
 let currentChartType = 'kp';      // 'kp' or 'flare'
 let currentTimeRange = '30m';     // '30m' or '24h'
 
-// Rolling history buffer (up to last 100 rows) & Offline Queue
+// Rolling history buffer (up to last 100 rows) & Pending Backend Sync Queue
 let telemetryHistory = [];
 let offlineQueue = [];
 let lastSheetTimestampMs = 0;
 let kpForecastSlots = [];
+let notificationTimer = null;
 
 let latestObservationalData = {
     bz: 0,
@@ -69,6 +80,27 @@ function hasInternetConnection() {
     return navigator.onLine !== false;
 }
 
+function showNotification(message, variant = 'info') {
+    const el = document.getElementById('sync-notification');
+    if (!el) return;
+
+    const borderMap = {
+        info: '#3b82f6',
+        warn: '#f59e0b',
+        success: '#10b981',
+        error: '#ef4444'
+    };
+
+    el.textContent = message;
+    el.style.borderLeftColor = borderMap[variant] || '#3b82f6';
+    el.style.display = 'block';
+
+    if (notificationTimer) clearTimeout(notificationTimer);
+    notificationTimer = setTimeout(() => {
+        el.style.display = 'none';
+    }, 6000);
+}
+
 // App Initialization
 document.addEventListener('DOMContentLoaded', () => {
     initClock();
@@ -76,7 +108,6 @@ document.addEventListener('DOMContentLoaded', () => {
     initForecastCharts();
     initEmailIntegration();
 
-    // Local-First Render instantly
     if (telemetryHistory.length > 0) {
         updateChartDisplay();
     } else {
@@ -90,10 +121,9 @@ document.addEventListener('DOMContentLoaded', () => {
         showNoInternetBanner(false);
     }
 
-    // On Logon: Fetch everything from Spreadsheet first (last 100 rows + forecast col J), fallback if Sheet fails
     runSyncCycle();
 
-    // Precision 5-Second Aligned Ticker: calls backend function to fetch telemetry
+    // Precision 5-Second Aligned Ticker
     let lastFetchedSecond = -1;
     setInterval(() => {
         const now = new Date();
@@ -104,12 +134,11 @@ document.addEventListener('DOMContentLoaded', () => {
         }
     }, 1000);
 
-    // 30-Second Connectivity & Sheet Sync Heartbeat
+    // 30-Second Connectivity, Sheet & Backend Recovery Heartbeat
     setInterval(() => {
         runSyncCycle();
     }, 30000);
 
-    // Event Listeners
     const refreshBtn = document.getElementById('refresh-btn');
     if (refreshBtn) {
         refreshBtn.addEventListener('click', async () => {
@@ -150,12 +179,14 @@ document.addEventListener('DOMContentLoaded', () => {
 window.addEventListener('online', () => {
     showNoInternetBanner(false);
     setConnectionStatus('live', 'Online — Syncing...');
+    showNotification('Internet connection restored. Syncing data...', 'info');
     runSyncCycle();
 });
 
 window.addEventListener('offline', () => {
     showNoInternetBanner(true);
     setConnectionStatus('offline', 'No Internet Connection');
+    showNotification('No internet connection. Showing cached data.', 'error');
 });
 
 function showNoInternetBanner(show) {
@@ -203,9 +234,9 @@ function saveGasUrl() {
     const url = inputEl ? inputEl.value.trim() : '';
     if (url) {
         localStorage.setItem('solar_gas_url', url);
-        alert('Google Apps Script URL saved successfully!');
+        showNotification('Google Apps Script URL saved.', 'success');
     } else {
-        alert('Please enter a valid Web App URL.');
+        showNotification('Please enter a valid Web App URL.', 'warn');
     }
 }
 
@@ -223,7 +254,6 @@ function fluxFromFlareString(flareStr) {
     }
 }
 
-// Parse CSV row with quoted JSON support for Column J
 function parseCsvRow(line) {
     const result = [];
     let current = '';
@@ -246,6 +276,164 @@ function parseCsvRow(line) {
     }
     result.push(current.trim());
     return result;
+}
+
+function buildPayloadFromCurrent(kpVal, flareVal, xrayFlux, windSpeed, windDensity, isAlertTrigger = false) {
+    return {
+        time: new Date().toISOString(),
+        kp: Number(kpVal).toFixed(2),
+        flare: flareVal,
+        xrayFlux: Number(xrayFlux).toExponential(2),
+        solarWindSpeed: Math.round(Number(windSpeed) || 410),
+        solarWindDensity: Number(windDensity) || 5.2,
+        nextPredictedKp: latestObservationalData.nextPredictedKp || '',
+        nextPredictedTime: latestObservationalData.nextPredictedTime || '',
+        flareProb: latestObservationalData.flareProbText || '',
+        bz: latestObservationalData.bz,
+        noaaMClassProb: latestObservationalData.noaaMClassProb,
+        noaaMaxForecastKp: latestObservationalData.noaaMaxForecastKp,
+        forecastSlots: kpForecastSlots,
+        isAlert: isAlertTrigger
+    };
+}
+
+function enqueueBackendPayload(payload) {
+    offlineQueue.push(payload);
+    if (offlineQueue.length > 500) offlineQueue.shift();
+    localStorage.setItem('solar_offline_queue', JSON.stringify(offlineQueue));
+}
+
+// Direct NOAA fallback when Apps Script fails to fetch info or probabilities
+async function fetchDirectNoaaFallback(isTick = false) {
+    let kpVal = parseFloat(document.getElementById('current-kp')?.textContent) || 2.0;
+    let flux = 1e-7;
+    let windSpeed = parseFloat(document.getElementById('solar-wind-speed')?.textContent) || 410;
+    let windDensity = 5.2;
+    let anyFetched = false;
+
+    try {
+        const kpRes = await fetch(ENDPOINTS.kp, { cache: 'no-store' });
+        if (kpRes.ok) {
+            const kpArr = await kpRes.json();
+            if (Array.isArray(kpArr) && kpArr.length > 0) {
+                const last = kpArr[kpArr.length - 1];
+                const parsed = parseFloat(last.kp || last.estimated_kp);
+                if (!isNaN(parsed)) {
+                    kpVal = parsed;
+                    anyFetched = true;
+                }
+            }
+        }
+    } catch (e) { console.warn('Direct NOAA Kp fallback error:', e); }
+
+    try {
+        const xrayRes = await fetch(ENDPOINTS.xray, { cache: 'no-store' });
+        if (xrayRes.ok) {
+            const xrayArr = await xrayRes.json();
+            if (Array.isArray(xrayArr) && xrayArr.length > 0) {
+                const last = xrayArr[xrayArr.length - 1];
+                const parsedFlux = parseFloat(last.flux);
+                if (!isNaN(parsedFlux) && parsedFlux > 0) {
+                    flux = parsedFlux;
+                    anyFetched = true;
+                }
+            }
+        }
+    } catch (e) { console.warn('Direct NOAA X-ray fallback error:', e); }
+
+    try {
+        const windRes = await fetch(ENDPOINTS.solarWind, { cache: 'no-store' });
+        if (windRes.ok) {
+            const windArr = await windRes.json();
+            if (Array.isArray(windArr) && windArr.length > 0) {
+                const last = windArr[windArr.length - 1];
+                const spd = parseFloat(last.proton_speed);
+                const den = parseFloat(last.proton_density);
+                if (!isNaN(spd)) { windSpeed = Math.round(spd); anyFetched = true; }
+                if (!isNaN(den)) { windDensity = den; anyFetched = true; }
+            }
+        }
+    } catch (e) { console.warn('Direct NOAA wind fallback error:', e); }
+
+    try {
+        const imfRes = await fetch(ENDPOINTS.imf, { cache: 'no-store' });
+        if (imfRes.ok) {
+            const imfArr = await imfRes.json();
+            if (Array.isArray(imfArr) && imfArr.length > 0) {
+                const last = imfArr[imfArr.length - 1];
+                const bzVal = parseFloat(last.bz_gsm ?? last[3]);
+                if (!isNaN(bzVal)) {
+                    latestObservationalData.bz = bzVal;
+                    anyFetched = true;
+                }
+            }
+        }
+    } catch (e) { console.warn('Direct NOAA IMF fallback error:', e); }
+
+    try {
+        const kpFcRes = await fetch(ENDPOINTS.noaa3DayKp, { cache: 'no-store' });
+        if (kpFcRes.ok) {
+            const rows = await kpFcRes.json();
+            if (Array.isArray(rows) && rows.length > 1) {
+                const slots = rows.slice(1)
+                    .filter(r => Array.isArray(r) && r[0] && r[1] !== undefined && r[1] !== null && r[1] !== '')
+                    .map(r => {
+                        const timeTag = String(r[0]);
+                        const ms = new Date(timeTag.replace(' ', 'T') + (timeTag.includes('Z') ? '' : 'Z')).getTime();
+                        return {
+                            timeTag,
+                            timestampMs: isNaN(ms) ? 0 : ms,
+                            kp: parseFloat(r[1]),
+                            kind: String(r[2] || '').toLowerCase()
+                        };
+                    })
+                    .filter(s => s.timestampMs > 0 && !isNaN(s.kp));
+
+                if (slots.length > 0) {
+                    kpForecastSlots = slots.slice(-24);
+                    latestObservationalData.noaaMaxForecastKp = Math.max(...kpForecastSlots.slice(-8).map(s => s.kp));
+                    const nextPred = slots.find(s => s.kind === 'predicted');
+                    if (nextPred) {
+                        latestObservationalData.nextPredictedKp = String(nextPred.kp);
+                        latestObservationalData.nextPredictedTime = nextPred.timeTag;
+                    }
+                    anyFetched = true;
+                }
+            }
+        }
+    } catch (e) { console.warn('Direct NOAA 3-day Kp fallback error:', e); }
+
+    try {
+        const probRes = await fetch(ENDPOINTS.noaaFlareProb, { cache: 'no-store' });
+        if (probRes.ok) {
+            const probArr = await probRes.json();
+            if (Array.isArray(probArr) && probArr.length > 0) {
+                const latest = probArr[probArr.length - 1] || probArr[0];
+                const rawM = latest.m_class_prob ?? latest.m_class_1d ?? latest.m1_class_prob ?? null;
+                const rawX = latest.x_class_prob ?? latest.x_class_1d ?? latest.x1_class_prob ?? null;
+                if (rawM !== null && rawM !== '' && !isNaN(Number(rawM))) {
+                    latestObservationalData.noaaMClassProb = Number(rawM);
+                    latestObservationalData.flareProbText = `M:${Number(rawM)}%`;
+                    anyFetched = true;
+                } else if (rawX !== null && rawX !== '' && !isNaN(Number(rawX))) {
+                    latestObservationalData.flareProbText = `X:${Number(rawX)}%`;
+                    anyFetched = true;
+                }
+            }
+        }
+    } catch (e) { console.warn('Direct NOAA flare prob fallback error:', e); }
+
+    if (anyFetched) {
+        updateUI({
+            kp: kpVal,
+            xrayFlux: flux,
+            solarWindSpeed: windSpeed,
+            solarWindDensity: windDensity
+        }, isTick);
+
+        const flareStr = calculateDetailedFlare(flux);
+        enqueueBackendPayload(buildPayloadFromCurrent(kpVal, flareStr, flux, windSpeed, windDensity, false));
+    }
 }
 
 // --- 1. FETCH EVERYTHING FROM SPREADSHEET (LAST 100 ROWS + COL J FORECAST DATA) ---
@@ -395,7 +583,7 @@ async function runSyncCycle() {
     await fetchData(true);
 }
 
-// --- 3. FLUSH ONLY UPDATES NEWER THAN THE SHEET'S LAST UPDATE ---
+// --- 3. FLUSH PENDING UPDATES TO APPS SCRIPT WHEN REACHABLE ---
 async function flushOfflineQueue(sheetLastMs = 0) {
     if (offlineQueue.length === 0 || !hasInternetConnection()) return;
     const url = getBackendUrl();
@@ -407,6 +595,7 @@ async function flushOfflineQueue(sheetLastMs = 0) {
     });
     localStorage.setItem('solar_offline_queue', JSON.stringify(offlineQueue));
 
+    let syncedCount = 0;
     while (offlineQueue.length > 0) {
         const item = offlineQueue[0];
         try {
@@ -416,11 +605,16 @@ async function flushOfflineQueue(sheetLastMs = 0) {
                 body: JSON.stringify(item)
             });
             offlineQueue.shift();
+            syncedCount++;
             localStorage.setItem('solar_offline_queue', JSON.stringify(offlineQueue));
         } catch (e) {
-            console.warn('Upload paused during sync.');
+            console.warn('Backend still unreachable during queue flush.');
             break;
         }
+    }
+
+    if (syncedCount > 0) {
+        showNotification(`Apps Script back online — synced ${syncedCount} queued update(s).`, 'success');
     }
 }
 
@@ -431,22 +625,7 @@ async function sendWebhookAlert(kpVal, flareVal, xrayFlux, windSpeed, windDensit
     const url = getBackendUrl();
     if (!url) return;
 
-    const payload = {
-        time: new Date().toISOString(),
-        kp: kpVal.toFixed(2),
-        flare: flareVal,
-        xrayFlux: Number(xrayFlux).toExponential(2),
-        solarWindSpeed: Math.round(windSpeed),
-        solarWindDensity: windDensity,
-        nextPredictedKp: latestObservationalData.nextPredictedKp || '',
-        nextPredictedTime: latestObservationalData.nextPredictedTime || '',
-        flareProb: latestObservationalData.flareProbText || '',
-        bz: latestObservationalData.bz,
-        noaaMClassProb: latestObservationalData.noaaMClassProb,
-        noaaMaxForecastKp: latestObservationalData.noaaMaxForecastKp,
-        forecastSlots: kpForecastSlots,
-        isAlert: isAlertTrigger
-    };
+    const payload = buildPayloadFromCurrent(kpVal, flareVal, xrayFlux, windSpeed, windDensity, isAlertTrigger);
 
     try {
         await fetch(url, {
@@ -455,17 +634,15 @@ async function sendWebhookAlert(kpVal, flareVal, xrayFlux, windSpeed, windDensit
             body: JSON.stringify(payload)
         });
     } catch (e) {
-        console.warn('Queueing telemetry point locally.', e);
-        offlineQueue.push(payload);
-        if (offlineQueue.length > 500) offlineQueue.shift();
-        localStorage.setItem('solar_offline_queue', JSON.stringify(offlineQueue));
+        console.warn('Queueing telemetry point for Apps Script sync.', e);
+        enqueueBackendPayload(payload);
     }
 }
 
 async function sendTestAlert() {
     const url = getBackendUrl();
     if (!url) {
-        alert('Please save your Google Apps Script Web App URL first.');
+        showNotification('Please save your Google Apps Script Web App URL first.', 'warn');
         return;
     }
 
@@ -484,27 +661,11 @@ async function sendTestAlert() {
 
     const isMOrAbove = flareText.startsWith('M') || flareText.startsWith('X');
     if (kpVal < 4.0 && !isMOrAbove) {
-        alert(`Test Alert Blocked: Current Kp (${kpVal}) and Solar Flare (${flareText}) are below threshold (Kp ≥ 4.0 or M/X-Class required).`);
+        showNotification(`Test Alert Blocked: Kp (${kpVal}) and Flare (${flareText}) below threshold.`, 'warn');
         return;
     }
 
-    const payload = {
-        time: new Date().toISOString(),
-        kp: kpVal.toFixed(2),
-        flare: flareText,
-        xrayFlux: xrayFlux,
-        solarWindSpeed: Math.round(windSpeed),
-        solarWindDensity: windDensity,
-        nextPredictedKp: latestObservationalData.nextPredictedKp || '',
-        nextPredictedTime: latestObservationalData.nextPredictedTime || '',
-        flareProb: latestObservationalData.flareProbText || '',
-        bz: latestObservationalData.bz,
-        noaaMClassProb: latestObservationalData.noaaMClassProb,
-        noaaMaxForecastKp: latestObservationalData.noaaMaxForecastKp,
-        forecastSlots: kpForecastSlots,
-        isAlert: true
-    };
-
+    const payload = buildPayloadFromCurrent(kpVal, flareText, xrayFlux, windSpeed, windDensity, true);
     const btn = document.getElementById('test-alert-btn');
     if (btn) btn.innerHTML = '<i class="fa-solid fa-spinner fa-spin"></i> Sending...';
 
@@ -514,18 +675,17 @@ async function sendTestAlert() {
             mode: 'no-cors',
             body: JSON.stringify(payload)
         });
-        alert('Test alert triggered and logged to Google Sheets successfully!');
+        showNotification('Test alert sent to Google Apps Script.', 'success');
     } catch (error) {
-        console.error('Error sending alert, queued locally:', error);
-        offlineQueue.push(payload);
-        localStorage.setItem('solar_offline_queue', JSON.stringify(offlineQueue));
-        alert('Request queued locally and will sync when reconnected.');
+        console.error('Error sending alert, queued for sync:', error);
+        enqueueBackendPayload(payload);
+        showNotification('Apps Script unreachable — test alert queued for sync.', 'warn');
     } finally {
         if (btn) btn.innerHTML = '<i class="fa-solid fa-paper-plane"></i> Send Test Email Alert';
     }
 }
 
-// Calls the Google Apps Script backend to fetch telemetry every 5s (or as fallback)
+// Calls Apps Script to fetch telemetry & probabilities; falls back to self-update & queues sync on failure
 async function fetchData(isTick = false) {
     if (isSimulationMode) {
         loadSimulationData(isTick);
@@ -549,6 +709,21 @@ async function fetchData(isTick = false) {
         const data = await res.json();
         if (!data || data.status === 'error') {
             throw new Error(data && data.message ? data.message : 'Backend error');
+        }
+
+        const missingProbOrInfo =
+            data.kp === undefined ||
+            data.kp === null ||
+            data.flare === undefined ||
+            data.flare === null ||
+            (data.noaaMClassProb === null && !data.flareProb);
+
+        if (backendWasDown) {
+            backendWasDown = false;
+            showNotification('Apps Script recovered — syncing queued updates...', 'success');
+            if (offlineQueue.length > 0) {
+                await flushOfflineQueue(lastSheetTimestampMs);
+            }
         }
 
         if (data.bz !== undefined) latestObservationalData.bz = parseFloat(data.bz) || 0;
@@ -584,17 +759,29 @@ async function fetchData(isTick = false) {
             solarWindDensity: parseFloat(data.solarWindDensity) || 5.2
         }, isTick);
 
+        if (missingProbOrInfo) {
+            showNotification('Apps Script returned incomplete data — supplemented from NOAA.', 'warn');
+            await fetchDirectNoaaFallback(false);
+        }
+
         setConnectionStatus('live', 'Backend Live (5s Poll)');
         return true;
     } catch (error) {
-        console.warn('Backend poll failed (internet may still be active):', error);
+        console.warn('Apps Script fetch failed — self-updating & queuing for sync:', error);
         if (!hasInternetConnection()) {
             showNoInternetBanner(true);
             setConnectionStatus('offline', 'No Internet Connection');
-        } else {
-            showNoInternetBanner(false);
-            setConnectionStatus('sim', 'Online — Backend Reconnecting');
+            return false;
         }
+
+        if (!backendWasDown) {
+            backendWasDown = true;
+            showNotification('Apps Script fetch failed — updating locally and queueing sync until recovery.', 'warn');
+        }
+
+        showNoInternetBanner(false);
+        setConnectionStatus('sim', 'Apps Script Fallback — Will Sync');
+        await fetchDirectNoaaFallback(isTick);
         return false;
     }
 }
