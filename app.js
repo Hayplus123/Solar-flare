@@ -9,7 +9,6 @@ const ENDPOINTS = {
 };
 
 const GAS_ALERT_URL = 'https://script.google.com/macros/s/AKfycbys99AC4kvUTWytVrMur4mPFBqxnd2r4tpYPLi7TbOcxscCdccETYKq8JJCUa8USHtr/exec';
-// Google Sheets Public CSV Export URL for instant, CORS-friendly history syncing
 const SHEET_CSV_URL = 'https://docs.google.com/spreadsheets/d/1uVUNHmMixQ4FHuhcjaZVHm2jGaB7an5TQ04h72rzCXA/gviz/tq?tqx=out:csv&sheet=Telemetry_Logs';
 
 let isSimulationMode = false;
@@ -21,6 +20,7 @@ let currentTimeRange = '30m';     // '30m' or '24h'
 let telemetryHistory = [];
 let offlineQueue = [];
 let isOnline = navigator.onLine;
+let lastSheetTimestampMs = 0;
 
 let latestObservationalData = {
     bz: 0,
@@ -55,7 +55,6 @@ if (savedVersion === STORAGE_VERSION && savedDate === todayUtcStr) {
         console.warn('Error loading local storage:', e);
     }
 } else {
-    // Wipe old corrupted cache and set new version
     localStorage.removeItem('solar_history');
     localStorage.removeItem('solar_prev_kp');
     localStorage.removeItem('solar_prev_flare');
@@ -78,8 +77,8 @@ document.addEventListener('DOMContentLoaded', () => {
         updateUI({ kp: 2.0, xrayFlux: 1e-7, solarWindSpeed: 410, solarWindDensity: 5.2 }, false);
     }
 
-    // Initial fetch from NOAA
-    fetchData(false);
+    // On Logon: Run full fallback sync cycle (loads last 100 from Sheet -> or falls back to NOAA -> or shows No Internet banner)
+    runSyncCycle();
 
     // Precision 5-Second Aligned Ticker (Fires on seconds ending in 0 or 5)
     let lastFetchedSecond = -1;
@@ -88,13 +87,13 @@ document.addEventListener('DOMContentLoaded', () => {
         const sec = now.getSeconds();
         if (sec % 5 === 0 && sec !== lastFetchedSecond) {
             lastFetchedSecond = sec;
-            fetchData(true); // Polls NOAA, updates UI, and logs to sheet
+            fetchData(true);
         }
     }, 1000);
 
     // 30-Second Connectivity & Sheet Sync Heartbeat
     setInterval(() => {
-        checkConnectionAndSync();
+        runSyncCycle();
     }, 30000);
 
     // Event Listeners
@@ -102,8 +101,7 @@ document.addEventListener('DOMContentLoaded', () => {
     if (refreshBtn) {
         refreshBtn.addEventListener('click', async () => {
             refreshBtn.innerHTML = '<i class="fa-solid fa-rotate fa-spin"></i>';
-            await fetchData(false);
-            await checkConnectionAndSync();
+            await runSyncCycle();
             refreshBtn.innerHTML = '<i class="fa-solid fa-rotate"></i>';
         });
     }
@@ -117,7 +115,6 @@ document.addEventListener('DOMContentLoaded', () => {
     const testAlertBtn = document.getElementById('test-alert-btn');
     if (testAlertBtn) testAlertBtn.addEventListener('click', sendTestAlert);
 
-    // Chart metric tabs
     document.querySelectorAll('.tab-btn').forEach(btn => {
         btn.addEventListener('click', (e) => {
             document.querySelectorAll('.tab-btn').forEach(b => b.classList.remove('active'));
@@ -127,7 +124,6 @@ document.addEventListener('DOMContentLoaded', () => {
         });
     });
 
-    // Timeline range tabs
     document.querySelectorAll('.time-tab-btn').forEach(btn => {
         btn.addEventListener('click', (e) => {
             document.querySelectorAll('.time-tab-btn').forEach(b => b.classList.remove('active'));
@@ -137,6 +133,35 @@ document.addEventListener('DOMContentLoaded', () => {
         });
     });
 });
+
+// Listen for browser online/offline events automatically
+window.addEventListener('online', () => runSyncCycle());
+window.addEventListener('offline', () => {
+    isOnline = false;
+    showNoInternetBanner(true);
+    setConnectionStatus('offline', 'No Internet Connection');
+});
+
+// --- BANNER & STATUS HELPERS ---
+function showNoInternetBanner(show) {
+    const banner = document.getElementById('no-internet-banner');
+    if (banner) {
+        banner.classList.toggle('visible', show);
+    }
+}
+
+function setConnectionStatus(status, text) {
+    const dot = document.getElementById('connection-dot');
+    const label = document.getElementById('connection-text');
+    if (dot) {
+        dot.className = 'dot ' + (
+            status === 'live' ? 'live-dot' :
+            status === 'sim' ? 'sim-dot' :
+            status === 'offline' ? 'offline-dot' : ''
+        );
+    }
+    if (label) label.textContent = text;
+}
 
 // Live UTC Clock
 function initClock() {
@@ -171,12 +196,11 @@ function saveGasUrl() {
     }
 }
 
-// Helper to convert logged flare strings back to flux
 function fluxFromFlareString(flareStr) {
     if (!flareStr || flareStr.length < 2) return 1e-7;
     const type = flareStr[0].toUpperCase();
     const val = parseFloat(flareStr.slice(1)) || 1.0;
-    switch(type) {
+    switch (type) {
         case 'X': return val * 1e-4;
         case 'M': return val * 1e-5;
         case 'C': return val * 1e-6;
@@ -186,69 +210,118 @@ function fluxFromFlareString(flareStr) {
     }
 }
 
-// 30-Second Heartbeat: Check connection & sync history from Google Sheets CSV (with strict data filtering)
-async function checkConnectionAndSync() {
+// --- 1. LOGON & HEARTBEAT: Pull last 100 updates from Google Sheets CSV ---
+async function syncFromSheetOnLoad(limit = 100) {
     try {
         const response = await fetch(SHEET_CSV_URL, { cache: 'no-store' });
-        if (!response.ok) throw new Error('Network response was not ok');
-        
+        if (!response.ok) throw new Error('Sheet CSV unreachable');
+
         const csvText = await response.text();
-        const rows = csvText.split('\n').map(row => row.split(',').map(cell => cell.replace(/^"|"$/g, '')));
-        
-        const validRows = rows.slice(1).filter(r => r.length >= 4 && r[1] !== undefined);
-        
-        if (validRows.length > 0) {
-            telemetryHistory = validRows.map(r => {
-                let timeStr = '00:00:00';
+        const rows = csvText
+            .trim()
+            .split('\n')
+            .map(row => row.split(',').map(cell => cell.replace(/^"|"$/g, '').trim()));
+
+        const parsedRows = rows.slice(1)
+            .filter(r => r.length >= 3 && r[0] && r[1] !== undefined)
+            .map(r => {
                 const rawTime = r[0];
-                if (rawTime) {
-                    if (rawTime.includes('T')) {
-                        timeStr = rawTime.slice(11, 19);
-                    } else if (rawTime.includes(':')) {
-                        const parts = rawTime.split(' ');
-                        const timePart = parts.find(p => p.includes(':'));
-                        if (timePart) timeStr = timePart.slice(0, 8);
-                    } else {
-                        const d = new Date(rawTime);
-                        if (!isNaN(d)) timeStr = d.toUTCString().slice(17, 25);
-                    }
-                }
+                const d = new Date(rawTime);
+                const timestampMs = !isNaN(d.getTime()) ? d.getTime() : 0;
+                const timeStr = !isNaN(d.getTime())
+                    ? d.toUTCString().slice(17, 25)
+                    : (rawTime.includes(':') ? rawTime.slice(0, 8) : '00:00:00');
 
                 const kp = parseFloat(r[1]);
                 const flareStr = r[2] || 'B7.49';
                 const flux = fluxFromFlareString(flareStr);
+
                 return {
+                    timestampMs,
                     time: timeStr,
-                    kp: kp,
-                    flux: flux,
+                    kp,
+                    flux,
                     flareScore: getFlareScore(flux),
-                    flareStr: flareStr
+                    flareStr
                 };
-            }).filter(item => item.time !== '00:00:00' && !isNaN(item.kp) && item.kp >= 0 && item.kp <= 9.0)
-              .slice(-360); // Drop corrupted rows, keep last 360 valid points
+            })
+            .filter(item => item.time !== '00:00:00' && !isNaN(item.kp) && item.kp >= 0 && item.kp <= 9.0);
+
+        if (parsedRows.length > 0) {
+            const recentRows = parsedRows.slice(-limit);
+            telemetryHistory = recentRows;
+            lastSheetTimestampMs = Math.max(...recentRows.map(r => r.timestampMs).filter(t => t > 0), 0);
 
             localStorage.setItem('solar_history', JSON.stringify(telemetryHistory));
             updateChartDisplay();
+
+            const latest = recentRows[recentRows.length - 1];
+            updateUI({
+                kp: latest.kp,
+                xrayFlux: latest.flux,
+                solarWindSpeed: 410,
+                solarWindDensity: 5.2
+            }, false);
         }
 
         isOnline = true;
-        setConnectionStatus('live', 'NOAA API: Live | Synced with Sheet');
+        showNoInternetBanner(false);
+        setConnectionStatus('live', 'Sheet Synced: Live');
 
         if (offlineQueue.length > 0) {
-            flushOfflineQueue();
+            await flushOfflineQueue(lastSheetTimestampMs);
         }
-    } catch (e) {
-        isOnline = false;
-        setConnectionStatus('sim', 'Offline Mode (Local Data Active)');
-        console.warn('Sheet sync heartbeat failed, running local-first:', e);
+        return true;
+
+    } catch (err) {
+        console.warn('Google Sheet offline — falling back to direct NOAA fetch.', err);
+        return false;
     }
 }
 
-// Flush Offline Queued Entries to Google Sheets
-async function flushOfflineQueue() {
+// --- 2. & 4. FULL FALLBACK CYCLE ---
+async function runSyncCycle() {
+    if (isSimulationMode) return;
+
+    // Step A: Try Google Sheet first
+    const sheetOk = await syncFromSheetOnLoad(100);
+    if (sheetOk) {
+        await fetchData(false);
+        return;
+    }
+
+    // Step B: Sheet failed -> Fetch directly from NOAA
+    try {
+        const res = await fetch(ENDPOINTS.kp, { cache: 'no-store' });
+        if (!res.ok) throw new Error('NOAA unreachable');
+
+        showNoInternetBanner(false);
+        setConnectionStatus('sim', 'Sheet Offline — Direct NOAA Active');
+        await fetchData(true);
+
+    } catch (noaaErr) {
+        // Step C: BOTH Sheet and NOAA failed -> No Internet Notification
+        isOnline = false;
+        showNoInternetBanner(true);
+        setConnectionStatus('offline', 'No Internet Connection');
+
+        if (telemetryHistory.length > 0) {
+            updateChartDisplay();
+        }
+    }
+}
+
+// --- 3. FLUSH ONLY UPDATES NEWER THAN THE SHEET'S LAST UPDATE ---
+async function flushOfflineQueue(sheetLastMs = 0) {
     if (offlineQueue.length === 0) return;
     const url = localStorage.getItem('solar_gas_url') || GAS_ALERT_URL;
     if (!url) return;
+
+    offlineQueue = offlineQueue.filter(item => {
+        const itemMs = new Date(item.time).getTime();
+        return isNaN(itemMs) || itemMs > sheetLastMs;
+    });
+    localStorage.setItem('solar_offline_queue', JSON.stringify(offlineQueue));
 
     while (offlineQueue.length > 0) {
         const item = offlineQueue[0];
@@ -261,18 +334,16 @@ async function flushOfflineQueue() {
             offlineQueue.shift();
             localStorage.setItem('solar_offline_queue', JSON.stringify(offlineQueue));
         } catch (e) {
+            console.warn('Upload paused; connection lost during sync.');
             break;
         }
     }
 }
 
-// Webhook & Google Sheets Logger with Offline Fallback Queue (Using ISO Timestamps)
+// Webhook & Google Sheets Logger with Offline Fallback Queue
 async function sendWebhookAlert(kpVal, flareVal, windSpeed, windDensity, isAlertTrigger = false) {
     const isMOrAbove = flareVal.startsWith('M') || flareVal.startsWith('X');
-    
-    if (isAlertTrigger && kpVal < 4.0 && !isMOrAbove) {
-        return;
-    }
+    if (isAlertTrigger && kpVal < 4.0 && !isMOrAbove) return;
 
     const url = localStorage.getItem('solar_gas_url') || GAS_ALERT_URL;
     if (!url) return;
@@ -300,7 +371,6 @@ async function sendWebhookAlert(kpVal, flareVal, windSpeed, windDensity, isAlert
     }
 }
 
-// Hardened Test Alert Trigger with Offline Fallback
 async function sendTestAlert() {
     const url = localStorage.getItem('solar_gas_url') || GAS_ALERT_URL;
     if (!url) {
@@ -318,7 +388,6 @@ async function sendTestAlert() {
     const windDensity = 5.2;
 
     const isMOrAbove = flareText.startsWith('M') || flareText.startsWith('X');
-
     if (kpVal < 4.0 && !isMOrAbove) {
         alert(`Test Alert Blocked: Current Kp (${kpVal}) and Solar Flare (${flareText}) are below threshold (Kp ≥ 4.0 or M/X-Class required).`);
         return;
@@ -353,7 +422,6 @@ async function sendTestAlert() {
     }
 }
 
-// Fetch Solar Observation & Forecasting APIs
 async function fetchSolarObservationData() {
     try {
         const imfRes = await fetch(ENDPOINTS.imf);
@@ -382,7 +450,6 @@ async function fetchSolarObservationData() {
     } catch (e) { console.warn('NOAA 3-Day Kp Model fetch failed', e); }
 }
 
-// Main Data Ingestion
 async function fetchData(isTick = false) {
     if (isSimulationMode) {
         loadSimulationData(isTick);
@@ -391,23 +458,29 @@ async function fetchData(isTick = false) {
 
     try {
         setConnectionStatus('loading', 'Updating NOAA Telemetry...');
-
         await fetchSolarObservationData();
 
         let kpVal = 2.0;
+        let anySuccess = false;
         try {
             const kpRes = await fetch(ENDPOINTS.kp);
-            const kpData = await kpRes.json();
-            const latest = kpData[kpData.length - 1];
-            kpVal = parseFloat(latest.kp || latest.estimated_kp || 2.0);
+            if (kpRes.ok) {
+                const kpData = await kpRes.json();
+                const latest = kpData[kpData.length - 1];
+                kpVal = parseFloat(latest.kp || latest.estimated_kp || 2.0);
+                anySuccess = true;
+            }
         } catch (e) { console.warn('Kp fetch failed', e); }
 
         let xrayFlux = 1e-7;
         try {
             const xrayRes = await fetch(ENDPOINTS.xray);
-            const xrayData = await xrayRes.json();
-            const latest = xrayData[xrayData.length - 1];
-            xrayFlux = parseFloat(latest.flux || 1e-7);
+            if (xrayRes.ok) {
+                const xrayData = await xrayRes.json();
+                const latest = xrayData[xrayData.length - 1];
+                xrayFlux = parseFloat(latest.flux || 1e-7);
+                anySuccess = true;
+            }
         } catch (e) { console.warn('X-ray fetch failed', e); }
 
         let windSpeed = 410;
@@ -419,11 +492,13 @@ async function fetchData(isTick = false) {
                 const latest = windData[windData.length - 1];
                 windDensity = parseFloat(latest.proton_density || 5.2);
                 windSpeed = parseFloat(latest.proton_speed || 410);
+                anySuccess = true;
             }
-        } catch (e) {
-            console.warn('Solar wind plasma fetch failed, using defaults', e);
-        }
+        } catch (e) { console.warn('Solar wind plasma fetch failed', e); }
 
+        if (!anySuccess) throw new Error('All NOAA endpoints unreachable');
+
+        showNoInternetBanner(false);
         updateUI({
             kp: kpVal,
             xrayFlux: xrayFlux,
@@ -433,55 +508,47 @@ async function fetchData(isTick = false) {
 
         setConnectionStatus('live', 'NOAA API: Live | Logging to Sheets');
     } catch (error) {
-        console.warn('Network error. Switching to simulation.', error);
-        setConnectionStatus('sim', 'API Offline (Simulation Active)');
-        loadSimulationData(isTick);
+        console.warn('No internet or NOAA unreachable.', error);
+        isOnline = false;
+        showNoInternetBanner(true);
+        setConnectionStatus('offline', 'No Internet Connection');
     }
 }
 
-// Simulation Toggle
 function toggleSimulationMode() {
     isSimulationMode = !isSimulationMode;
     const btn = document.getElementById('toggle-mode-btn');
     if (isSimulationMode) {
         if (btn) btn.innerHTML = '<i class="fa-solid fa-cloud"></i> Live API Mode';
+        showNoInternetBanner(false);
         setConnectionStatus('sim', 'Simulation Mode');
         loadSimulationData(false);
     } else {
         if (btn) btn.innerHTML = '<i class="fa-solid fa-sliders"></i> Simulation Mode';
-        fetchData(false);
+        runSyncCycle();
     }
 }
 
-function setConnectionStatus(status, text) {
-    const dot = document.getElementById('connection-dot');
-    const label = document.getElementById('connection-text');
-    if (dot) dot.className = 'dot ' + (status === 'live' ? 'live-dot' : status === 'sim' ? 'sim-dot' : '');
-    if (label) label.textContent = text;
-}
-
-// Load Simulated Data
 function loadSimulationData(isTick = false) {
     const randomKp = Math.floor(Math.random() * 5) + 1;
     const fractionalChoice = [0.00, 0.33, 0.67][Math.floor(Math.random() * 3)];
     latestObservationalData.bz = (Math.random() * 20 - 10).toFixed(1);
     latestObservationalData.noaaMClassProb = Math.floor(Math.random() * 40) + 10;
-    
-    const simulatedData = {
+
+    updateUI({
         kp: (randomKp + fractionalChoice).toFixed(2),
         xrayFlux: Math.random() * 8e-6 + 5e-7,
         solarWindSpeed: (350 + Math.random() * 150).toFixed(1),
         solarWindDensity: (3 + Math.random() * 8).toFixed(1)
-    };
-    updateUI(simulatedData, isTick);
+    }, isTick);
 }
 
 function getFlareScore(flux) {
     if (flux >= 1e-4) return 4 + Math.min(5, (flux / 1e-4) / 10);
-    if (flux >= 1e-5) return 3 + Math.min(1, (flux / 1e-5) / 10);
-    if (flux >= 1e-6) return 2 + Math.min(1, (flux / 1e-6) / 10);
-    if (flux >= 1e-7) return 1 + Math.min(1, (flux / 1e-7) / 10);
-    return Math.min(1, (flux / 1e-8) / 10);
+    if (flux >= 1e-5) return 3 + Math.min(1, (flux - 1e-5) / 9e-5);
+    if (flux >= 1e-6) return 2 + Math.min(1, (flux - 1e-6) / 9e-6);
+    if (flux >= 1e-7) return 1 + Math.min(1, (flux - 1e-7) / 9e-7);
+    return Math.min(1, flux / 1e-7);
 }
 
 function calculateDetailedFlare(flux) {
@@ -492,14 +559,12 @@ function calculateDetailedFlare(flux) {
     return `A${(flux / 1e-8).toFixed(2)}`;
 }
 
-// Advanced Observational Probability Engine
 function calculateProbabilities(windSpeed, windDensity, flux, currentKp) {
     const bz = latestObservationalData.bz;
     let bzRiskFactor = bz < -5 ? Math.abs(bz) * 4 : 0;
     let kpSpeedFactor = Math.max(0, (windSpeed - 400) / 250);
-    
+
     let baseKpProb = ((currentKp / 5.0) * 35) + (kpSpeedFactor * 25) + bzRiskFactor + (windDensity > 8 ? 15 : 5);
-    
     if (latestObservationalData.noaaMaxForecastKp !== null) {
         let modelPredictionProb = (latestObservationalData.noaaMaxForecastKp / 5.0) * 100;
         baseKpProb = (baseKpProb * 0.6) + (modelPredictionProb * 0.4);
@@ -511,7 +576,7 @@ function calculateProbabilities(windSpeed, windDensity, flux, currentKp) {
 
     let flareRatio = flux / 1e-5;
     let calculatedFlareProb = Math.min(99, Math.max(5, Math.round(flareRatio * 40 + (flux > 1e-6 ? 20 : 5))));
-    
+
     let finalFlareProb = calculatedFlareProb;
     if (latestObservationalData.noaaMClassProb !== null) {
         finalFlareProb = Math.round((calculatedFlareProb * 0.4) + (latestObservationalData.noaaMClassProb * 0.6));
@@ -523,17 +588,15 @@ function calculateProbabilities(windSpeed, windDensity, flux, currentKp) {
     return { kpProb, kpEstPeak, kpEta, flareProb: finalFlareProb, flareRiskClass, flareEta };
 }
 
-// Web Audio Synthesizer
 function playAudioAlert(type) {
     try {
         const AudioContext = window.AudioContext || window.webkitAudioContext;
         const ctx = new AudioContext();
         const osc = ctx.createOscillator();
         const gain = ctx.createGain();
-        
         osc.connect(gain);
         gain.connect(ctx.destination);
-        
+
         if (type === 'beep') {
             osc.type = 'sine';
             osc.frequency.setValueAtTime(880, ctx.currentTime);
@@ -556,11 +619,9 @@ function playAudioAlert(type) {
     }
 }
 
-// Strict Notification Watcher & Sheet Logger
 function evaluateSoundTriggers(currentKp, currentFlux, windSpeed, windDensity) {
     const currentFlareScore = getFlareScore(currentFlux);
     const detailedFlare = calculateDetailedFlare(currentFlux);
-
     const meetsThreshold = currentKp >= 4.0 || currentFlux >= 1e-5;
     let isAlertTrigger = false;
 
@@ -570,12 +631,9 @@ function evaluateSoundTriggers(currentKp, currentFlux, windSpeed, windDensity) {
 
         if ((isKpHigher || isFlareHigher) && meetsThreshold) {
             isAlertTrigger = true;
-            const isAlarmLevel = currentKp > 6.0 || currentFlux >= 1e-4;
-            const isBeepLevel = (currentKp >= 4.0 && currentKp <= 6.0) || (currentFlux >= 1e-5 && currentFlux < 1e-4);
-
-            if (isAlarmLevel) {
+            if (currentKp > 6.0 || currentFlux >= 1e-4) {
                 playAudioAlert('alarm');
-            } else if (isBeepLevel) {
+            } else if ((currentKp >= 4.0 && currentKp <= 6.0) || (currentFlux >= 1e-5 && currentFlux < 1e-4)) {
                 playAudioAlert('beep');
             }
         }
@@ -583,14 +641,12 @@ function evaluateSoundTriggers(currentKp, currentFlux, windSpeed, windDensity) {
 
     previousKp = currentKp;
     previousFlareScore = currentFlareScore;
-
     localStorage.setItem('solar_prev_kp', previousKp);
     localStorage.setItem('solar_prev_flare', previousFlareScore);
 
     sendWebhookAlert(currentKp, detailedFlare, windSpeed, windDensity, isAlertTrigger);
 }
 
-// Update UI
 function updateUI(data, isTick = true) {
     const currentKp = parseFloat(data.kp) || 2.0;
     const flux = Number(data.xrayFlux);
@@ -601,7 +657,6 @@ function updateUI(data, isTick = true) {
 
     if (isTick) {
         evaluateSoundTriggers(currentKp, flux, windSpeed, windDensity);
-
         const nowStr = new Date().toISOString().slice(11, 19);
         telemetryHistory.push({ time: nowStr, kp: currentKp, flux: flux, flareScore: flareScore, flareStr: flareStr });
         if (telemetryHistory.length > 360) telemetryHistory.shift();
@@ -617,17 +672,16 @@ function updateUI(data, isTick = true) {
 
     const progressEl = document.getElementById('kp-progress');
     if (progressEl) progressEl.style.width = `${(currentKp / 9) * 100}%`;
-    
+
     let statusText = 'Quiet Conditions';
     if (currentKp >= 5) statusText = 'G1-G3 Geomagnetic Storm Warning';
     else if (currentKp >= 4) statusText = 'Active Geomagnetic Activity';
-    
+
     const labelEl = document.getElementById('kp-status-label');
     if (labelEl) labelEl.textContent = statusText;
 
-    const detailedFlare = calculateDetailedFlare(flux);
     const flareEl = document.getElementById('current-flare');
-    if (flareEl) flareEl.textContent = detailedFlare;
+    if (flareEl) flareEl.textContent = flareStr;
 
     const flareTimeEl = document.getElementById('flare-time');
     if (flareTimeEl) flareTimeEl.textContent = `Flux: ${flux.toExponential(2)} W/m²`;
@@ -638,7 +692,6 @@ function updateUI(data, isTick = true) {
     const windDensityEl = document.getElementById('solar-wind-density');
     if (windDensityEl) windDensityEl.textContent = `Density: ${windDensity} p/cm³`;
 
-    // Probability Tab Updates
     const probKpVal = document.getElementById('prob-kp-val');
     if (probKpVal) probKpVal.textContent = `${probs.kpProb}%`;
     const probKpEta = document.getElementById('prob-kp-eta');
@@ -652,7 +705,6 @@ function updateUI(data, isTick = true) {
     updateChartDisplay();
 }
 
-// Chart Initialization
 function initChart() {
     const canvas = document.getElementById('spaceWeatherChart');
     if (!canvas) return;
@@ -686,9 +738,8 @@ function initChart() {
                                 const index = context.dataIndex;
                                 if (currentTimeRange === '30m' && telemetryHistory[index] && telemetryHistory[index].flareStr) {
                                     return `Solar Flare: ${telemetryHistory[index].flareStr}`;
-                                } else {
-                                    return `Solar Flare Level: Class Score ${val.toFixed(2)}`;
                                 }
+                                return `Solar Flare Level: Class Score ${val.toFixed(2)}`;
                             }
                         }
                     }
@@ -697,7 +748,7 @@ function initChart() {
             scales: {
                 y: {
                     grid: { color: '#213253' },
-                    ticks: { 
+                    ticks: {
                         color: '#94a3b8',
                         callback: function(value) {
                             if (currentChartType === 'flare') {
@@ -722,7 +773,6 @@ function initChart() {
     });
 }
 
-// Render Chart Display
 function updateChartDisplay() {
     if (!weatherChart) return;
 
@@ -738,7 +788,6 @@ function updateChartDisplay() {
             dataPoints = telemetryHistory.map(item => currentChartType === 'kp' ? (Number(item.kp) || 0) : (Number(item.flareScore) || 0));
         }
     } else {
-        // 24 Hour View: Dynamically sample real history from telemetryHistory
         if (telemetryHistory.length > 0) {
             const step = Math.max(1, Math.floor(telemetryHistory.length / 7));
             const sampled = [];
@@ -751,7 +800,6 @@ function updateChartDisplay() {
                 sampled.push(telemetryHistory[telemetryHistory.length - 1]);
                 sampleLabels.push(telemetryHistory[telemetryHistory.length - 1].time);
             }
-
             labels = sampleLabels;
             dataPoints = sampled.map(item => currentChartType === 'kp' ? (Number(item.kp) || 0) : (Number(item.flareScore) || 0));
         } else {
@@ -773,10 +821,9 @@ function updateChartDisplay() {
         weatherChart.data.datasets[0].label = 'Solar Flare Class Level';
         weatherChart.data.datasets[0].borderColor = '#10b981';
         weatherChart.data.datasets[0].backgroundColor = 'rgba(16, 185, 129, 0.1)';
-        
         weatherChart.options.scales.y.min = 0;
         const maxFlare = dataPoints.length > 0 ? Math.max(...dataPoints, 2.0) : 2.0;
-        weatherChart.options.scales.y.max = Math.min(6, Math.ceil(maxFlare + 1)); 
+        weatherChart.options.scales.y.max = Math.min(6, Math.ceil(maxFlare + 1));
     }
 
     weatherChart.update();

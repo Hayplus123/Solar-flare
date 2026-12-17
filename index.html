@@ -33,6 +33,24 @@
             margin: 0 auto;
         }
 
+        /* No Internet Banner */
+        .offline-banner {
+            display: none;
+            background-color: var(--accent-red);
+            color: #ffffff;
+            padding: 12px 20px;
+            border-radius: 8px;
+            margin-bottom: 16px;
+            font-weight: 600;
+            align-items: center;
+            justify-content: space-between;
+            gap: 10px;
+            box-shadow: 0 4px 12px rgba(239, 68, 68, 0.3);
+        }
+        .offline-banner.visible {
+            display: flex;
+        }
+
         header {
             display: flex;
             justify-content: space-between;
@@ -79,6 +97,7 @@
         }
         .dot.live-dot { background: var(--accent-green); box-shadow: 0 0 8px var(--accent-green); }
         .dot.sim-dot { background: var(--accent-blue); }
+        .dot.offline-dot { background: var(--accent-red); box-shadow: 0 0 8px var(--accent-red); }
 
         button {
             background: var(--card-bg);
@@ -222,6 +241,11 @@
     </style>
 </head>
 <body>
+    <div id="no-internet-banner" class="offline-banner">
+        <span><i class="fa-solid fa-wifi-slash"></i> No Internet Connection — Both Google Sheets and NOAA API are unreachable. Showing last saved local data.</span>
+        <button onclick="runSyncCycle()" style="background: rgba(255,255,255,0.2); border: 1px solid rgba(255,255,255,0.4); color: white;">Retry</button>
+    </div>
+
     <div class="container">
         <!-- Header -->
         <header>
@@ -330,10 +354,8 @@
         </div>
     </div>
 
-    <!-- Script linking -->
     <script src="app.js"></script>
     <script>
-        // Simple tab switching logic for top navigation buttons
         document.querySelectorAll('.nav-tab-btn').forEach(btn => {
             btn.addEventListener('click', (e) => {
                 document.querySelectorAll('.nav-tab-btn').forEach(b => b.classList.remove('active'));
