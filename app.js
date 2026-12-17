@@ -1,5 +1,14 @@
+const ENDPOINTS = {
+    kp: 'https://services.swpc.noaa.gov/json/planetary_k_index_1m.json',
+    xray: 'https://services.swpc.noaa.gov/json/goes/primary/xrays-6-hour.json',
+    solarWind: 'https://services.swpc.noaa.gov/json/rtsw/rtsw_wind_1m.json',
+    imf: 'https://services.swpc.noaa.gov/json/rtsw/rtsw_mag_1m.json',
+    noaa3DayKp: 'https://services.swpc.noaa.gov/products/noaa-planetary-k-index-forecast.json',
+    noaaFlareProb: 'https://services.swpc.noaa.gov/json/solar_probabilities.json'
+};
+
 const GAS_ALERT_URL = 'https://script.google.com/macros/s/AKfycbys99AC4kvUTWytVrMur4mPFBqxnd2r4tpYPLi7TbOcxscCdccETYKq8JJCUa8USHtr/exec';
-// Columns: A=Timestamp, B=Kp, C=Flare, D=X-Ray Flux (W/m²), E=WindSpeed, F=WindDensity
+// Columns: A=Timestamp, B=Kp, C=Flare, D=X-Ray Flux (W/m²), E=WindSpeed, F=WindDensity, G=Next Predicted Kp, H=Predicted Kp Time (UTC), I=Flare Prob
 const SHEET_CSV_URL = 'https://docs.google.com/spreadsheets/d/1uVUNHmMixQ4FHuhcjaZVHm2jGaB7an5TQ04h72rzCXA/gviz/tq?tqx=out:csv&sheet=Telemetry_Logs';
 const LAST_ROWS_LIMIT = 100;
 
@@ -8,17 +17,19 @@ let weatherChart = null;
 let currentChartType = 'kp';      // 'kp' or 'flare'
 let currentTimeRange = '30m';     // '30m' or '24h'
 
-// Rolling history buffer (holds up to the last 100 rows from the sheet) & Offline Queue
+// Rolling history buffer (up to last 100 rows) & Offline Queue
 let telemetryHistory = [];
 let offlineQueue = [];
-let isOnline = navigator.onLine;
 let lastSheetTimestampMs = 0;
 
 let latestObservationalData = {
     bz: 0,
     noaaMClassProb: null,
     noaaXClassProb: null,
-    noaaMaxForecastKp: null
+    noaaMaxForecastKp: null,
+    nextPredictedKp: '',
+    nextPredictedTime: '',
+    flareProbText: ''
 };
 
 // --- DAILY PERSISTENCE & LOCAL STORAGE INITIALIZATION (Cache Buster v2) ---
@@ -60,6 +71,10 @@ function getBackendUrl() {
     return (localStorage.getItem('solar_gas_url') || GAS_ALERT_URL).trim();
 }
 
+function hasInternetConnection() {
+    return navigator.onLine !== false;
+}
+
 // App Initialization
 document.addEventListener('DOMContentLoaded', () => {
     initClock();
@@ -73,7 +88,14 @@ document.addEventListener('DOMContentLoaded', () => {
         updateUI({ kp: 2.0, xrayFlux: 1e-7, solarWindSpeed: 410, solarWindDensity: 5.2 }, false);
     }
 
-    // On Logon: Pull last 100 rows from Sheet -> or call backend -> or show No Internet banner
+    if (!hasInternetConnection()) {
+        showNoInternetBanner(true);
+        setConnectionStatus('offline', 'No Internet Connection');
+    } else {
+        showNoInternetBanner(false);
+    }
+
+    // On Logon: Pull last 100 rows from Sheet -> or call backend -> or show No Internet only if offline
     runSyncCycle();
 
     // Precision 5-Second Aligned Ticker: calls backend function to fetch telemetry
@@ -130,9 +152,13 @@ document.addEventListener('DOMContentLoaded', () => {
     });
 });
 
-window.addEventListener('online', () => runSyncCycle());
+window.addEventListener('online', () => {
+    showNoInternetBanner(false);
+    setConnectionStatus('live', 'Online — Syncing...');
+    runSyncCycle();
+});
+
 window.addEventListener('offline', () => {
-    isOnline = false;
     showNoInternetBanner(true);
     setConnectionStatus('offline', 'No Internet Connection');
 });
@@ -140,7 +166,7 @@ window.addEventListener('offline', () => {
 function showNoInternetBanner(show) {
     const banner = document.getElementById('no-internet-banner');
     if (banner) {
-        banner.classList.toggle('visible', show);
+        banner.classList.toggle('visible', Boolean(show));
     }
 }
 
@@ -204,17 +230,28 @@ function fluxFromFlareString(flareStr) {
 
 // --- 1. PULL THE LAST 100 ROWS FROM GOOGLE SHEETS & UPDATE THE CHART ---
 async function syncFromSheetOnLoad(limit = LAST_ROWS_LIMIT) {
+    if (!hasInternetConnection()) {
+        showNoInternetBanner(true);
+        setConnectionStatus('offline', 'No Internet Connection');
+        return false;
+    }
+
     try {
         const response = await fetch(SHEET_CSV_URL, { cache: 'no-store' });
-        if (!response.ok) throw new Error('Sheet CSV unreachable');
+        if (!response.ok) throw new Error('Sheet CSV HTTP error ' + response.status);
 
         const csvText = await response.text();
+        // Guard against HTML login/error pages returned when sheet isn't public
+        if (csvText.trim().startsWith('<!DOCTYPE') || csvText.trim().startsWith('<html')) {
+            throw new Error('Sheet CSV returned HTML instead of CSV');
+        }
+
         const rows = csvText
             .trim()
             .split('\n')
             .map(row => row.split(',').map(cell => cell.replace(/^"|"$/g, '').trim()));
 
-        // Columns: r[0]=Timestamp, r[1]=Kp, r[2]=Flare, r[3]=X-Ray Flux (W/m²), r[4]=WindSpeed, r[5]=WindDensity
+        // Columns: r[0]=Timestamp, r[1]=Kp, r[2]=Flare, r[3]=X-Ray Flux (W/m²), r[4]=WindSpeed, r[5]=WindDensity, r[6]=Next Predicted Kp, r[7]=Predicted Kp Time, r[8]=Flare Prob
         const parsedRows = rows.slice(1)
             .filter(r => r.length >= 4 && r[0] && r[1] !== undefined)
             .map(r => {
@@ -242,7 +279,10 @@ async function syncFromSheetOnLoad(limit = LAST_ROWS_LIMIT) {
                     flareScore: getFlareScore(flux),
                     flareStr,
                     windSpeed,
-                    windDensity
+                    windDensity,
+                    nextPredictedKp: r[6] || '',
+                    nextPredictedTime: r[7] || '',
+                    flareProbText: r[8] || ''
                 };
             })
             .filter(item => item.time !== '00:00:00' && !isNaN(item.kp) && item.kp >= 0 && item.kp <= 9.0);
@@ -256,6 +296,10 @@ async function syncFromSheetOnLoad(limit = LAST_ROWS_LIMIT) {
             updateChartDisplay();
 
             const latest = lastRows[lastRows.length - 1];
+            latestObservationalData.nextPredictedKp = latest.nextPredictedKp;
+            latestObservationalData.nextPredictedTime = latest.nextPredictedTime;
+            latestObservationalData.flareProbText = latest.flareProbText;
+
             updateUI({
                 kp: latest.kp,
                 xrayFlux: latest.flux,
@@ -264,7 +308,6 @@ async function syncFromSheetOnLoad(limit = LAST_ROWS_LIMIT) {
             }, false);
         }
 
-        isOnline = true;
         showNoInternetBanner(false);
         setConnectionStatus('live', `Sheet Synced (Last ${Math.min(parsedRows.length, limit)} rows)`);
 
@@ -274,7 +317,7 @@ async function syncFromSheetOnLoad(limit = LAST_ROWS_LIMIT) {
         return true;
 
     } catch (err) {
-        console.warn('Google Sheet offline — falling back to backend fetch.', err);
+        console.warn('Google Sheet sync skipped/unavailable (internet still active):', err);
         return false;
     }
 }
@@ -283,28 +326,28 @@ async function syncFromSheetOnLoad(limit = LAST_ROWS_LIMIT) {
 async function runSyncCycle() {
     if (isSimulationMode) return;
 
+    if (!hasInternetConnection()) {
+        showNoInternetBanner(true);
+        setConnectionStatus('offline', 'No Internet Connection');
+        if (telemetryHistory.length > 0) updateChartDisplay();
+        return;
+    }
+
+    showNoInternetBanner(false);
+
     const sheetOk = await syncFromSheetOnLoad(LAST_ROWS_LIMIT);
     if (sheetOk) {
         await fetchData(false);
         return;
     }
 
-    // Sheet failed -> call backend function directly
-    const backendOk = await fetchData(true);
-    if (!backendOk) {
-        isOnline = false;
-        showNoInternetBanner(true);
-        setConnectionStatus('offline', 'No Internet Connection');
-
-        if (telemetryHistory.length > 0) {
-            updateChartDisplay();
-        }
-    }
+    // Sheet unavailable -> call backend function directly
+    await fetchData(true);
 }
 
 // --- 3. FLUSH ONLY UPDATES NEWER THAN THE SHEET'S LAST UPDATE ---
 async function flushOfflineQueue(sheetLastMs = 0) {
-    if (offlineQueue.length === 0) return;
+    if (offlineQueue.length === 0 || !hasInternetConnection()) return;
     const url = getBackendUrl();
     if (!url) return;
 
@@ -325,7 +368,7 @@ async function flushOfflineQueue(sheetLastMs = 0) {
             offlineQueue.shift();
             localStorage.setItem('solar_offline_queue', JSON.stringify(offlineQueue));
         } catch (e) {
-            console.warn('Upload paused; connection lost during sync.');
+            console.warn('Upload paused during sync.');
             break;
         }
     }
@@ -345,6 +388,9 @@ async function sendWebhookAlert(kpVal, flareVal, xrayFlux, windSpeed, windDensit
         xrayFlux: Number(xrayFlux).toExponential(2),
         solarWindSpeed: Math.round(windSpeed),
         solarWindDensity: windDensity,
+        nextPredictedKp: latestObservationalData.nextPredictedKp || '',
+        nextPredictedTime: latestObservationalData.nextPredictedTime || '',
+        flareProb: latestObservationalData.flareProbText || '',
         isAlert: isAlertTrigger
     };
 
@@ -355,7 +401,7 @@ async function sendWebhookAlert(kpVal, flareVal, xrayFlux, windSpeed, windDensit
             body: JSON.stringify(payload)
         });
     } catch (e) {
-        console.warn('Network offline. Queuing telemetry point locally.', e);
+        console.warn('Queueing telemetry point locally.', e);
         offlineQueue.push(payload);
         if (offlineQueue.length > 500) offlineQueue.shift();
         localStorage.setItem('solar_offline_queue', JSON.stringify(offlineQueue));
@@ -395,6 +441,9 @@ async function sendTestAlert() {
         xrayFlux: xrayFlux,
         solarWindSpeed: Math.round(windSpeed),
         solarWindDensity: windDensity,
+        nextPredictedKp: latestObservationalData.nextPredictedKp || '',
+        nextPredictedTime: latestObservationalData.nextPredictedTime || '',
+        flareProb: latestObservationalData.flareProbText || '',
         isAlert: true
     };
 
@@ -412,7 +461,7 @@ async function sendTestAlert() {
         console.error('Error sending alert, queued locally:', error);
         offlineQueue.push(payload);
         localStorage.setItem('solar_offline_queue', JSON.stringify(offlineQueue));
-        alert('Network offline. Alert queued and will sync when reconnected.');
+        alert('Request queued locally and will sync when reconnected.');
     } finally {
         if (btn) btn.innerHTML = '<i class="fa-solid fa-paper-plane"></i> Send Test Email Alert';
     }
@@ -425,17 +474,23 @@ async function fetchData(isTick = false) {
         return true;
     }
 
+    if (!hasInternetConnection()) {
+        showNoInternetBanner(true);
+        setConnectionStatus('offline', 'No Internet Connection');
+        return false;
+    }
+
     const backendUrl = getBackendUrl();
     if (!backendUrl) return false;
 
     try {
         setConnectionStatus('loading', 'Fetching via Backend...');
         const res = await fetch(`${backendUrl}?action=telemetry&_=${Date.now()}`, { cache: 'no-store' });
-        if (!res.ok) throw new Error('Backend fetch failed');
+        if (!res.ok) throw new Error('Backend HTTP ' + res.status);
 
         const data = await res.json();
-        if (!data || data.status === 'error' || data.status === 'unavailable') {
-            throw new Error(data && data.message ? data.message : 'Backend returned unavailable');
+        if (!data || data.status === 'error') {
+            throw new Error(data && data.message ? data.message : 'Backend error');
         }
 
         if (data.bz !== undefined) latestObservationalData.bz = parseFloat(data.bz) || 0;
@@ -445,6 +500,9 @@ async function fetchData(isTick = false) {
         if (data.noaaMaxForecastKp !== undefined && data.noaaMaxForecastKp !== null) {
             latestObservationalData.noaaMaxForecastKp = parseFloat(data.noaaMaxForecastKp);
         }
+        if (data.nextPredictedKp !== undefined) latestObservationalData.nextPredictedKp = data.nextPredictedKp;
+        if (data.nextPredictedTime !== undefined) latestObservationalData.nextPredictedTime = data.nextPredictedTime;
+        if (data.flareProb !== undefined) latestObservationalData.flareProbText = data.flareProb;
 
         showNoInternetBanner(false);
         updateUI({
@@ -457,10 +515,14 @@ async function fetchData(isTick = false) {
         setConnectionStatus('live', 'Backend Live (5s Poll)');
         return true;
     } catch (error) {
-        console.warn('Backend telemetry fetch failed.', error);
-        isOnline = false;
-        showNoInternetBanner(true);
-        setConnectionStatus('offline', 'No Internet Connection');
+        console.warn('Backend poll failed (internet may still be active):', error);
+        if (!hasInternetConnection()) {
+            showNoInternetBanner(true);
+            setConnectionStatus('offline', 'No Internet Connection');
+        } else {
+            showNoInternetBanner(false);
+            setConnectionStatus('sim', 'Online — Backend Reconnecting');
+        }
         return false;
     }
 }
@@ -522,7 +584,9 @@ function calculateProbabilities(windSpeed, windDensity, flux, currentKp) {
 
     let kpProb = Math.min(98, Math.max(5, Math.round(baseKpProb)));
     let kpEstPeak = Math.min(9.0, currentKp + (bz < -8 ? 2.0 : (windSpeed > 500 ? 1.2 : 0.4))).toFixed(2);
-    let kpEta = bz < -6 ? "Imminent (15–45 min)" : (windSpeed > 450 ? "3–6 hours" : "Quiet Outlook (24h)");
+    let kpEta = latestObservationalData.nextPredictedTime
+        ? `Next Pred Kp ${latestObservationalData.nextPredictedKp || '--'} @ ${latestObservationalData.nextPredictedTime}`
+        : (bz < -6 ? "Imminent (15–45 min)" : (windSpeed > 450 ? "3–6 hours" : "Quiet Outlook (24h)"));
 
     let flareRatio = flux / 1e-5;
     let calculatedFlareProb = Math.min(99, Math.max(5, Math.round(flareRatio * 40 + (flux > 1e-6 ? 20 : 5))));
@@ -533,7 +597,9 @@ function calculateProbabilities(windSpeed, windDensity, flux, currentKp) {
     }
 
     let flareRiskClass = flux >= 1e-4 ? "X-Class Active" : (finalFlareProb >= 40 ? "M-Class Risk Elevated" : "C-Class Baseline");
-    let flareEta = finalFlareProb >= 50 ? "High Risk Window (1–6h)" : "Stable Sunspot Window";
+    let flareEta = latestObservationalData.flareProbText
+        ? `${latestObservationalData.flareProbText} | ${finalFlareProb >= 50 ? "High Risk Window (1–6h)" : "Stable Sunspot Window"}`
+        : (finalFlareProb >= 50 ? "High Risk Window (1–6h)" : "Stable Sunspot Window");
 
     return { kpProb, kpEstPeak, kpEta, flareProb: finalFlareProb, flareRiskClass, flareEta };
 }
