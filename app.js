@@ -125,7 +125,7 @@ document.addEventListener('DOMContentLoaded', () => {
 
     runSyncCycle();
 
-    // Precision 5-Second Aligned Ticker
+    // Precision 5-Second Aligned Ticker: calls Apps Script backend
     let lastFetchedSecond = -1;
     setInterval(() => {
         const now = new Date();
@@ -136,7 +136,7 @@ document.addEventListener('DOMContentLoaded', () => {
         }
     }, 1000);
 
-    // 30-Second Connectivity, Sheet & Backend Recovery Heartbeat
+    // 30-Second Connectivity, Backend & Spreadsheet Sync Heartbeat
     setInterval(() => {
         runSyncCycle();
     }, 30000);
@@ -181,7 +181,7 @@ document.addEventListener('DOMContentLoaded', () => {
 window.addEventListener('online', () => {
     showNoInternetBanner(false);
     setConnectionStatus('live', 'Online — Syncing...');
-    showNotification('Internet connection restored. Syncing data...', 'info');
+    showNotification('Internet connection restored. Syncing via Apps Script...', 'info');
     runSyncCycle();
 });
 
@@ -438,7 +438,7 @@ async function fetchDirectNoaaFallback(isTick = false) {
     }
 }
 
-// --- 1. FETCH EVERYTHING FROM SPREADSHEET (LAST 100 ROWS + COL J FORECAST DATA) ---
+// Pulls history & forecast rows from the Google Sheet CSV
 async function syncFromSheetOnLoad(limit = LAST_ROWS_LIMIT) {
     if (!hasInternetConnection()) {
         showNoInternetBanner(true);
@@ -559,12 +559,12 @@ async function syncFromSheetOnLoad(limit = LAST_ROWS_LIMIT) {
         return true;
 
     } catch (err) {
-        console.warn('Spreadsheet connection failed — falling back:', err);
+        console.warn('Spreadsheet CSV read failed:', err);
         return false;
     }
 }
 
-// --- 2. & 4. FULL FALLBACK CYCLE ---
+// Flow: App calls Apps Script -> Apps Script calls API -> logs to Spreadsheet & returns to App -> App syncs Spreadsheet
 async function runSyncCycle() {
     if (isSimulationMode) return;
 
@@ -577,15 +577,18 @@ async function runSyncCycle() {
 
     showNoInternetBanner(false);
 
-    const sheetOk = await syncFromSheetOnLoad(LAST_ROWS_LIMIT);
-    if (sheetOk) {
-        return;
-    }
+    // 1. Load existing spreadsheet history for immediate display
+    await syncFromSheetOnLoad(LAST_ROWS_LIMIT);
 
-    await fetchData(true);
+    // 2. Call Apps Script (which fetches NOAA API, appends to Spreadsheet, and returns data)
+    const backendOk = await fetchData(false);
+    if (backendOk) {
+        // 3. Re-sync from Spreadsheet so chart/history reflects backend write
+        await syncFromSheetOnLoad(LAST_ROWS_LIMIT);
+    }
 }
 
-// --- 3. FLUSH PENDING UPDATES TO APPS SCRIPT WHEN REACHABLE ---
+// Flush pending updates to Apps Script when reachable
 async function flushOfflineQueue(sheetLastMs = 0) {
     if (offlineQueue.length === 0 || !hasInternetConnection()) return;
     const url = getBackendUrl();
@@ -687,7 +690,7 @@ async function sendTestAlert() {
     }
 }
 
-// Calls Apps Script to fetch telemetry & probabilities; falls back to self-update & queues sync on failure
+// Calls Apps Script to fetch telemetry & probabilities; falls back to direct NOAA + queue on failure
 async function fetchData(isTick = false) {
     if (isSimulationMode) {
         loadSimulationData(isTick);
@@ -704,8 +707,8 @@ async function fetchData(isTick = false) {
     if (!backendUrl) return false;
 
     try {
-        setConnectionStatus('loading', 'Fetching via Backend...');
-        const res = await fetch(`${backendUrl}?action=telemetry&_=${Date.now()}`, { cache: 'no-store' });
+        setConnectionStatus('loading', 'Calling Apps Script...');
+        const res = await fetch(`${backendUrl}?action=telemetry&log=${isTick ? '1' : '0'}&_=${Date.now()}`, { cache: 'no-store' });
         if (!res.ok) throw new Error('Backend HTTP ' + res.status);
 
         const data = await res.json();
