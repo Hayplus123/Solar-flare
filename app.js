@@ -15,6 +15,7 @@ const LAST_ROWS_LIMIT = 100;
 let isSimulationMode = false;
 let backendWasDown = false;
 let weatherChart = null;
+let probSummaryChart = null;
 let kpForecastChart = null;
 let flareForecastChart = null;
 let currentChartType = 'kp';      // 'kp' or 'flare'
@@ -105,6 +106,7 @@ function showNotification(message, variant = 'info') {
 document.addEventListener('DOMContentLoaded', () => {
     initClock();
     initChart();
+    initProbChart();
     initForecastCharts();
     initEmailIntegration();
 
@@ -1017,8 +1019,108 @@ function updateUI(data, isTick = true) {
     const probFlareEta = document.getElementById('prob-flare-eta');
     if (probFlareEta) probFlareEta.textContent = `${probs.flareRiskClass} | Window: ${probs.flareEta}`;
 
+    updateProbChart(probs);
     updateForecastCharts(currentKp, flux, probs);
     updateChartDisplay();
+}
+
+function initProbChart() {
+    const canvas = document.getElementById('probSummaryChart');
+    if (!canvas || probSummaryChart) return;
+
+    const ctx = canvas.getContext('2d');
+    probSummaryChart = new Chart(ctx, {
+        type: 'bar',
+        data: {
+            labels: ['Current Window', '+3h Window', '+6h Window', '+12h Window'],
+            datasets: [
+                {
+                    label: 'Kp Storm Prob (%)',
+                    data: [10, 10, 10, 10],
+                    backgroundColor: 'rgba(59, 130, 246, 0.7)',
+                    borderColor: '#3b82f6',
+                    borderWidth: 1.5,
+                    borderRadius: 4
+                },
+                {
+                    label: 'Solar Flare Prob (%)',
+                    data: [10, 10, 10, 10],
+                    backgroundColor: 'rgba(16, 185, 129, 0.7)',
+                    borderColor: '#10b981',
+                    borderWidth: 1.5,
+                    borderRadius: 4
+                }
+            ]
+        },
+        options: {
+            responsive: true,
+            maintainAspectRatio: false,
+            plugins: {
+                legend: {
+                    display: true,
+                    labels: { color: '#cbd5e1' }
+                },
+                tooltip: {
+                    callbacks: {
+                        label: function(ctx) {
+                            return `${ctx.dataset.label}: ${Number(ctx.raw || 0)}%`;
+                        }
+                    }
+                }
+            },
+            scales: {
+                y: {
+                    min: 0,
+                    max: 100,
+                    grid: { color: '#213253' },
+                    ticks: {
+                        color: '#94a3b8',
+                        callback: function(value) {
+                            return `${value}%`;
+                        }
+                    }
+                },
+                x: {
+                    grid: { color: '#213253' },
+                    ticks: { color: '#94a3b8' }
+                }
+            }
+        }
+    });
+}
+
+function updateProbChart(probs) {
+    if (!probSummaryChart || !probs) return;
+
+    const kpBase = Number(probs.kpProb) || 0;
+    const flareBase = Number(probs.flareProb) || 0;
+
+    const slot3h = getClosestKpForecastForOffsetHours(3);
+    const slot6h = getClosestKpForecastForOffsetHours(6);
+    const slot12h = getClosestKpForecastForOffsetHours(12);
+
+    const kpSeries = [
+        kpBase,
+        Math.min(98, Math.max(5, Math.round((kpBase * 0.7) + ((slot3h.kp / 5) * 30)))),
+        Math.min(98, Math.max(5, Math.round((kpBase * 0.6) + ((slot6h.kp / 5) * 40)))),
+        Math.min(98, Math.max(5, Math.round((kpBase * 0.5) + ((slot12h.kp / 5) * 50))))
+    ];
+
+    const flareSeries = [
+        flareBase,
+        flareBase,
+        Math.max(5, Math.round(flareBase * 0.95)),
+        Math.max(5, Math.round(flareBase * 0.9))
+    ];
+
+    probSummaryChart.data.datasets[0].data = kpSeries;
+    probSummaryChart.data.datasets[1].data = flareSeries;
+    probSummaryChart.update();
+
+    const noteEl = document.getElementById('prob-chart-note');
+    if (noteEl) {
+        noteEl.textContent = `Current: Kp ${kpBase}% | Flare ${flareBase}% (3h/6h/12h use closest available forecast windows)`;
+    }
 }
 
 function initForecastCharts() {
