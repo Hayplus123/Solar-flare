@@ -12,15 +12,18 @@ const GAS_ALERT_URL = 'https://script.google.com/macros/s/AKfycbys99AC4kvUTWytVr
 const SHEET_CSV_URL = 'https://docs.google.com/spreadsheets/d/1uVUNHmMixQ4FHuhcjaZVHm2jGaB7an5TQ04h72rzCXA/gviz/tq?tqx=out:csv&sheet=Telemetry_Logs';
 const LAST_ROWS_LIMIT = 100;
 const FAILURE_THRESHOLD = 2;
+const FALLBACK_SYNC_INTERVAL_MS = 30000; // Scheduled fallback sync every 30s
 
 let isSimulationMode = false;
 let backendWasDown = false;
 let isSyncing = false;
 let isFetching = false;
+let isScheduledFallbackSyncing = false;
 let consecutiveBackendFailures = 0;
 let plannedFallbackActive = false;
 let plannedStepIndex = 0;
 let frozenProbabilities = null;
+let fallbackSyncTimer = null;
 
 let weatherChart = null;
 let probSummaryChart = null;
@@ -158,13 +161,14 @@ document.addEventListener('DOMContentLoaded', () => {
 
     if (!hasInternetConnection()) {
         showNoInternetBanner(true);
-        setConnectionStatus('offline', 'No Internet Connection — Planned Mode');
+        setConnectionStatus('offline', 'No Internet Connection — Scheduled Fallback');
         activateAndSavePlannedSnapshot(false, true);
     } else {
         showNoInternetBanner(false);
     }
 
     runSyncCycle();
+    startScheduledFallbackSync();
 
     // Precision 5-Second Aligned Ticker: calls backend or advances planned telemetry every 5s
     let lastFetchedSecond = -1;
@@ -180,11 +184,6 @@ document.addEventListener('DOMContentLoaded', () => {
             }
         }
     }, 1000);
-
-    // 30-Second Connectivity, Backend & Spreadsheet Sync Heartbeat
-    setInterval(() => {
-        runSyncCycle();
-    }, 30000);
 
     const refreshBtn = document.getElementById('refresh-btn');
     if (refreshBtn) {
@@ -223,18 +222,47 @@ document.addEventListener('DOMContentLoaded', () => {
     });
 });
 
+// Scheduled fallback sync runner (runs every FALLBACK_SYNC_INTERVAL_MS)
+function startScheduledFallbackSync() {
+    if (fallbackSyncTimer) clearInterval(fallbackSyncTimer);
+    fallbackSyncTimer = setInterval(() => {
+        runScheduledFallbackSync();
+    }, FALLBACK_SYNC_INTERVAL_MS);
+}
+
+async function runScheduledFallbackSync() {
+    if (isSimulationMode || isScheduledFallbackSyncing) return;
+    isScheduledFallbackSyncing = true;
+
+    try {
+        if (!hasInternetConnection()) {
+            showNoInternetBanner(true);
+            setConnectionStatus('offline', 'No Internet — Scheduled Fallback');
+            return;
+        }
+
+        if (offlineQueue.length > 0) {
+            await flushOfflineQueue(lastSheetTimestampMs);
+        }
+
+        await runSyncCycle();
+    } finally {
+        isScheduledFallbackSyncing = false;
+    }
+}
+
 window.addEventListener('online', () => {
     showNoInternetBanner(false);
     setConnectionStatus('live', 'Online — Syncing...');
-    showNotification('Connection restored — syncing queued telemetry...', 'info');
-    runSyncCycle();
+    showNotification('Connection restored — syncing queued fallback telemetry...', 'info');
+    runScheduledFallbackSync();
 });
 
 window.addEventListener('offline', () => {
     showNoInternetBanner(true);
-    setConnectionStatus('offline', 'No Internet Connection — Planned Mode');
+    setConnectionStatus('offline', 'No Internet — Scheduled Fallback');
     activateAndSavePlannedSnapshot(false, true);
-    showNotification('Connection lost — keeping last probabilities & following planned telemetry.', 'warn');
+    showNotification('Connection lost — keeping last probabilities & syncing on schedule.', 'warn');
 });
 
 function showNoInternetBanner(show) {
@@ -404,12 +432,12 @@ function activateAndSavePlannedSnapshot(isTick = false, notify = true) {
 
     setConnectionStatus(
         hasInternetConnection() ? 'sim' : 'offline',
-        'Planned Fallback Active (5s)'
+        'Planned Fallback (Scheduled Sync)'
     );
 
     if (notify && firstActivation) {
         showNotification(
-            'Fallback active — saved last probabilities & advancing planned 5s telemetry.',
+            'Fallback active — probabilities frozen & queued to sync on schedule.',
             'warn'
         );
     }
@@ -571,7 +599,7 @@ async function fetchDirectNoaaFallback(isTick = false) {
 async function syncFromSheetOnLoad(limit = LAST_ROWS_LIMIT, updateStatus = true) {
     if (!hasInternetConnection()) {
         showNoInternetBanner(true);
-        setConnectionStatus('offline', 'No Internet Connection — Planned Mode');
+        setConnectionStatus('offline', 'No Internet — Scheduled Fallback');
         activateAndSavePlannedSnapshot(false, true);
         return false;
     }
@@ -713,7 +741,7 @@ async function runSyncCycle() {
     try {
         if (!hasInternetConnection()) {
             showNoInternetBanner(true);
-            setConnectionStatus('offline', 'No Internet Connection — Planned Mode');
+            setConnectionStatus('offline', 'No Internet — Scheduled Fallback');
             activateAndSavePlannedSnapshot(false, true);
             return;
         }
@@ -733,7 +761,7 @@ async function runSyncCycle() {
     }
 }
 
-// Flush pending updates to Apps Script when reachable
+// Flush pending updates to Apps Script according to schedule when reachable
 async function flushOfflineQueue(sheetLastMs = 0) {
     if (offlineQueue.length === 0 || !hasInternetConnection()) return;
     const url = getBackendUrl();
@@ -758,13 +786,13 @@ async function flushOfflineQueue(sheetLastMs = 0) {
             syncedCount++;
             localStorage.setItem('solar_offline_queue', JSON.stringify(offlineQueue));
         } catch (e) {
-            console.warn('Backend still unreachable during queue flush.');
+            console.warn('Backend still unreachable during scheduled queue sync.');
             break;
         }
     }
 
     if (syncedCount > 0) {
-        showNotification(`Backend back online — synced ${syncedCount} queued update(s).`, 'success');
+        showNotification(`Scheduled sync complete — sent ${syncedCount} fallback update(s).`, 'success');
     }
 }
 
@@ -784,7 +812,7 @@ async function sendWebhookAlert(kpVal, flareVal, xrayFlux, windSpeed, windDensit
             body: JSON.stringify(payload)
         });
     } catch (e) {
-        console.warn('Queueing telemetry point for Apps Script sync.', e);
+        console.warn('Queueing telemetry point for scheduled Apps Script sync.', e);
         enqueueBackendPayload(payload);
     }
 }
@@ -827,9 +855,9 @@ async function sendTestAlert() {
         });
         showNotification('Test alert sent to Google Apps Script.', 'success');
     } catch (error) {
-        console.error('Error sending alert, queued for sync:', error);
+        console.error('Error sending alert, queued for scheduled sync:', error);
         enqueueBackendPayload(payload);
-        showNotification('Apps Script unreachable — test alert queued for sync.', 'warn');
+        showNotification('Apps Script unreachable — test alert queued for scheduled sync.', 'warn');
     } finally {
         if (btn) btn.innerHTML = '<i class="fa-solid fa-paper-plane"></i> Send Test Email Alert';
     }
@@ -848,7 +876,7 @@ async function fetchData(isTick = false) {
     try {
         if (!hasInternetConnection()) {
             showNoInternetBanner(true);
-            setConnectionStatus('offline', 'No Internet Connection — Planned Mode');
+            setConnectionStatus('offline', 'No Internet — Scheduled Fallback');
             activateAndSavePlannedSnapshot(isTick, true);
             return false;
         }
@@ -941,7 +969,7 @@ async function fetchData(isTick = false) {
 
         if (!hasInternetConnection()) {
             showNoInternetBanner(true);
-            setConnectionStatus('offline', 'No Internet Connection — Planned Mode');
+            setConnectionStatus('offline', 'No Internet — Scheduled Fallback');
             activateAndSavePlannedSnapshot(isTick, true);
             return false;
         }
@@ -952,7 +980,7 @@ async function fetchData(isTick = false) {
             if (!noaaOk) {
                 activateAndSavePlannedSnapshot(isTick, true);
             } else {
-                setConnectionStatus('sim', 'NOAA Fallback — Queued for Sync');
+                setConnectionStatus('sim', 'NOAA Fallback — Scheduled Sync');
             }
         }
         return false;
