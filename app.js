@@ -12,7 +12,7 @@ const GAS_ALERT_URL = 'https://script.google.com/macros/s/AKfycbys99AC4kvUTWytVr
 const SHEET_CSV_URL = 'https://docs.google.com/spreadsheets/d/1uVUNHmMixQ4FHuhcjaZVHm2jGaB7an5TQ04h72rzCXA/gviz/tq?tqx=out:csv&sheet=Telemetry_Logs';
 const LAST_ROWS_LIMIT = 100;
 const FAILURE_THRESHOLD = 3;
-const LIVE_POLL_INTERVAL_MS = 30000;
+const LIVE_LOOP_INTERVAL_MS = 5000;
 const FETCH_TIMEOUT_MS = 12000;
 
 let isSimulationMode = false;
@@ -22,7 +22,7 @@ let isFetching = false;
 let consecutiveBackendFailures = 0;
 let plannedFallbackActive = false;
 let lastOnlineTimeMs = Date.now();
-let livePollTimer = null;
+let liveLoopTimer = null;
 
 let weatherChart = null;
 let probSummaryChart = null;
@@ -205,8 +205,8 @@ document.addEventListener('DOMContentLoaded', () => {
         showNoInternetBanner(false);
     }
 
-    runSyncCycle();
-    startLivePolling();
+    runEvery5SecCycle(false);
+    startFiveSecondLoop();
 
     const refreshBtn = document.getElementById('refresh-btn');
     if (refreshBtn) {
@@ -214,7 +214,7 @@ document.addEventListener('DOMContentLoaded', () => {
             refreshBtn.innerHTML = '<i class="fa-solid fa-rotate fa-spin"></i>';
             consecutiveBackendFailures = 0;
             plannedFallbackActive = false;
-            await runSyncCycle();
+            await runEvery5SecCycle(true);
             refreshBtn.innerHTML = '<i class="fa-solid fa-rotate"></i>';
         });
     }
@@ -247,18 +247,42 @@ document.addEventListener('DOMContentLoaded', () => {
     });
 });
 
-function startLivePolling() {
-    if (livePollTimer) clearInterval(livePollTimer);
-    livePollTimer = setInterval(async () => {
-        if (isSimulationMode) return;
-        if (!hasInternetConnection()) {
-            showNoInternetBanner(true);
-            activateAndSaveTimeBasedOffline(true, false);
-            return;
+function startFiveSecondLoop() {
+    if (liveLoopTimer) clearInterval(liveLoopTimer);
+    liveLoopTimer = setInterval(() => {
+        runEvery5SecCycle(true);
+    }, LIVE_LOOP_INTERVAL_MS);
+}
+
+// 1. Asks Apps Script for info (when online), 2. Updates frontend, 3. Sends/syncs backend data
+async function runEvery5SecCycle(isTick = true) {
+    if (isSimulationMode) {
+        loadSimulationData(isTick);
+        return;
+    }
+
+    if (!hasInternetConnection()) {
+        showNoInternetBanner(true);
+        activateAndSaveTimeBasedOffline(isTick, false);
+        return;
+    }
+
+    showNoInternetBanner(false);
+
+    const fetchedFromAppsScript = await fetchData(isTick);
+    if (!fetchedFromAppsScript) {
+        const sheetOk = await syncFromSheetOnLoad(LAST_ROWS_LIMIT, false);
+        if (!sheetOk && consecutiveBackendFailures >= FAILURE_THRESHOLD) {
+            const noaaOk = await fetchDirectNoaaFallback(isTick);
+            if (!noaaOk) {
+                activateAndSaveTimeBasedOffline(isTick, false);
+            }
         }
-        await fetchData(false);
-        await syncFromSheetOnLoad(LAST_ROWS_LIMIT, true);
-    }, LIVE_POLL_INTERVAL_MS);
+    }
+
+    if (offlineQueue.length > 0) {
+        await flushOfflineQueue(lastSheetTimestampMs);
+    }
 }
 
 window.addEventListener('online', () => {
@@ -267,7 +291,7 @@ window.addEventListener('online', () => {
     consecutiveBackendFailures = 0;
     plannedFallbackActive = false;
     showNotification('Connection restored — syncing telemetry...', 'info');
-    runSyncCycle();
+    runEvery5SecCycle(true);
 });
 
 window.addEventListener('offline', () => {
@@ -365,6 +389,7 @@ function parseCsvRow(line) {
     return result;
 }
 
+// Subtracts lastOnlineTimeMs from Date.now() and steps scheduled flare/Kp & probabilities
 function computeTimeBasedOfflineState(nowMs = Date.now()) {
     const elapsedMs = Math.max(0, nowMs - lastOnlineTimeMs);
     const elapsedHours = elapsedMs / 3600000;
@@ -672,7 +697,7 @@ async function fetchDirectNoaaFallback(isTick = false) {
         }, isTick);
 
         const flareStr = calculateDetailedFlare(flux);
-        enqueueBackendPayload(buildPayloadFromCurrent(kpVal, flareStr, flux, windSpeed, windDensity, false, freshProbs));
+        sendBackendSnapshot(kpVal, flareStr, flux, windSpeed, windDensity, false, freshProbs);
         return true;
     }
 
@@ -836,35 +861,6 @@ async function syncFromSheetOnLoad(limit = LAST_ROWS_LIMIT, updateStatus = true)
     }
 }
 
-async function runSyncCycle() {
-    if (isSimulationMode || isSyncing) return;
-    isSyncing = true;
-
-    try {
-        if (!hasInternetConnection()) {
-            showNoInternetBanner(true);
-            activateAndSaveTimeBasedOffline(false, true);
-            return;
-        }
-
-        showNoInternetBanner(false);
-
-        const sheetOk = await syncFromSheetOnLoad(LAST_ROWS_LIMIT, true);
-        const backendOk = await fetchData(false);
-
-        if (backendOk) {
-            await syncFromSheetOnLoad(LAST_ROWS_LIMIT, false);
-        } else if (!sheetOk) {
-            const noaaOk = await fetchDirectNoaaFallback(false);
-            if (!noaaOk && consecutiveBackendFailures >= FAILURE_THRESHOLD) {
-                activateAndSaveTimeBasedOffline(false, true);
-            }
-        }
-    } finally {
-        isSyncing = false;
-    }
-}
-
 async function flushOfflineQueue(sheetLastMs = 0) {
     if (offlineQueue.length === 0 || !hasInternetConnection()) return;
     const url = getBackendUrl();
@@ -889,24 +885,26 @@ async function flushOfflineQueue(sheetLastMs = 0) {
             syncedCount++;
             localStorage.setItem('solar_offline_queue', JSON.stringify(offlineQueue));
         } catch (e) {
-            console.warn('Backend still unreachable during scheduled queue sync.');
+            console.warn('Backend still unreachable during queue sync.');
             break;
         }
     }
 
     if (syncedCount > 0) {
-        showNotification(`Scheduled sync complete — sent ${syncedCount} queued update(s).`, 'success');
+        showNotification(`Backend synced — sent ${syncedCount} queued update(s).`, 'success');
     }
 }
 
-async function sendWebhookAlert(kpVal, flareVal, xrayFlux, windSpeed, windDensity, isAlertTrigger = false) {
-    const isMOrAbove = flareVal.startsWith('M') || flareVal.startsWith('X');
-    if (isAlertTrigger && kpVal < 4.0 && !isMOrAbove) return;
-
+async function sendBackendSnapshot(kpVal, flareVal, xrayFlux, windSpeed, windDensity, isAlertTrigger = false, probsOverride = null) {
     const url = getBackendUrl();
     if (!url) return;
 
-    const payload = buildPayloadFromCurrent(kpVal, flareVal, xrayFlux, windSpeed, windDensity, isAlertTrigger);
+    const payload = buildPayloadFromCurrent(kpVal, flareVal, xrayFlux, windSpeed, windDensity, isAlertTrigger, probsOverride);
+
+    if (!hasInternetConnection()) {
+        enqueueBackendPayload(payload);
+        return;
+    }
 
     try {
         await fetchWithTimeout(url, {
@@ -915,9 +913,15 @@ async function sendWebhookAlert(kpVal, flareVal, xrayFlux, windSpeed, windDensit
             body: JSON.stringify(payload)
         });
     } catch (e) {
-        console.warn('Queueing telemetry point for scheduled Apps Script sync.', e);
+        console.warn('Queueing backend snapshot for retry.', e);
         enqueueBackendPayload(payload);
     }
+}
+
+async function sendWebhookAlert(kpVal, flareVal, xrayFlux, windSpeed, windDensity, isAlertTrigger = false) {
+    const isMOrAbove = flareVal.startsWith('M') || flareVal.startsWith('X');
+    if (isAlertTrigger && kpVal < 4.0 && !isMOrAbove) return;
+    await sendBackendSnapshot(kpVal, flareVal, xrayFlux, windSpeed, windDensity, isAlertTrigger);
 }
 
 async function sendTestAlert() {
@@ -958,9 +962,9 @@ async function sendTestAlert() {
         });
         showNotification('Test alert sent to Google Apps Script.', 'success');
     } catch (error) {
-        console.error('Error sending alert, queued for scheduled sync:', error);
+        console.error('Error sending alert, queued for retry:', error);
         enqueueBackendPayload(payload);
-        showNotification('Apps Script unreachable — test alert queued for scheduled sync.', 'warn');
+        showNotification('Apps Script unreachable — test alert queued.', 'warn');
     } finally {
         if (btn) btn.innerHTML = '<i class="fa-solid fa-paper-plane"></i> Send Test Email Alert';
     }
@@ -985,6 +989,7 @@ async function fetchData(isTick = false) {
         const backendUrl = getBackendUrl();
         if (!backendUrl) return false;
 
+        // Step 1: Ask Apps Script for info
         const res = await fetchWithTimeout(`${backendUrl}?action=telemetry&log=${isTick ? '1' : '0'}&_=${Date.now()}`, {
             cache: 'no-store'
         });
@@ -1050,6 +1055,7 @@ async function fetchData(isTick = false) {
         const fluxVal = Number(data.xrayFlux) || fluxFromFlareString(data.flare || 'B1.00');
         const windSpeedVal = parseFloat(data.solarWindSpeed) || 410;
         const windDensityVal = parseFloat(data.solarWindDensity) || 5.2;
+        const flareStr = data.flare || calculateDetailedFlare(fluxVal);
 
         const currentProbs = calculateProbabilities(windSpeedVal, windDensityVal, fluxVal, kpVal);
         plannedAnchorState = {
@@ -1062,19 +1068,23 @@ async function fetchData(isTick = false) {
             baseFlareProb: currentProbs.flareProb
         };
 
+        // Step 2: Send/update frontend
         showNoInternetBanner(false);
         updateUI({
             kp: kpVal,
             xrayFlux: fluxVal,
             solarWindSpeed: windSpeedVal,
             solarWindDensity: windDensityVal
-        }, isTick);
+        }, isTick, currentProbs);
 
-        setConnectionStatus('live', 'Backend Live (30s Poll)');
+        // Step 3: Send/sync backend data
+        await sendBackendSnapshot(kpVal, flareStr, fluxVal, windSpeedVal, windDensityVal, false, currentProbs);
+
+        setConnectionStatus('live', 'Backend Live (5s Loop)');
         return true;
     } catch (error) {
         consecutiveBackendFailures++;
-        console.warn(`Backend check #${consecutiveBackendFailures} failed:`, error);
+        console.warn(`Apps Script check #${consecutiveBackendFailures} failed:`, error);
 
         if (!hasInternetConnection()) {
             showNoInternetBanner(true);
@@ -1085,7 +1095,7 @@ async function fetchData(isTick = false) {
         if (consecutiveBackendFailures >= FAILURE_THRESHOLD) {
             backendWasDown = true;
             await fetchDirectNoaaFallback(isTick);
-            setConnectionStatus('sim', 'NOAA Fallback (Retrying Sheet/Backend)');
+            setConnectionStatus('sim', 'NOAA Fallback (5s Loop)');
         }
         return false;
     } finally {
@@ -1105,7 +1115,7 @@ function toggleSimulationMode() {
         if (btn) btn.innerHTML = '<i class="fa-solid fa-sliders"></i> Simulation Mode';
         plannedFallbackActive = false;
         consecutiveBackendFailures = 0;
-        runSyncCycle();
+        runEvery5SecCycle(true);
     }
 }
 
@@ -1256,7 +1266,9 @@ function evaluateSoundTriggers(currentKp, currentFlux, windSpeed, windDensity) {
     localStorage.setItem('solar_prev_kp', previousKp);
     localStorage.setItem('solar_prev_flare', previousFlareScore);
 
-    sendWebhookAlert(currentKp, detailedFlare, currentFlux, windSpeed, windDensity, isAlertTrigger);
+    if (isAlertTrigger) {
+        sendWebhookAlert(currentKp, detailedFlare, currentFlux, windSpeed, windDensity, true);
+    }
 }
 
 function updateUI(data, isTick = true, probsOverride = null) {
