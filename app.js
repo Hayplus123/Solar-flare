@@ -170,7 +170,6 @@ document.addEventListener('DOMContentLoaded', () => {
     runSyncCycle();
     startScheduledFallbackSync();
 
-    // Precision 5-Second Aligned Ticker: always attempts live fetch when online; advances planned fallback if offline/in fallback
     let lastFetchedSecond = -1;
     setInterval(() => {
         const now = new Date();
@@ -356,20 +355,40 @@ function parseCsvRow(line) {
     return result;
 }
 
+function ensureForecastFieldsPopulated(kpVal, xrayFlux, windSpeed, windDensity) {
+    const probs = frozenProbabilities || calculateProbabilities(windSpeed, windDensity, xrayFlux, kpVal);
+    if (!latestObservationalData.nextPredictedKp) {
+        latestObservationalData.nextPredictedKp = String(probs.kpEstPeak || Number(kpVal).toFixed(2));
+    }
+    if (!latestObservationalData.nextPredictedTime) {
+        latestObservationalData.nextPredictedTime = new Date(Date.now() + 3 * 3600 * 1000).toISOString().replace('T', ' ').slice(0, 19) + ' UTC';
+    }
+    if (!latestObservationalData.flareProbText) {
+        latestObservationalData.flareProbText = `Flare Risk: ${probs.flareProb}%`;
+    }
+    return probs;
+}
+
 function buildPayloadFromCurrent(kpVal, flareVal, xrayFlux, windSpeed, windDensity, isAlertTrigger = false) {
+    const fluxNum = Number(xrayFlux) || 1e-7;
+    const kpNum = Number(kpVal) || 2.0;
+    const wsNum = Math.round(Number(windSpeed) || 410);
+    const wdNum = Number(windDensity) || 5.2;
+    const probs = ensureForecastFieldsPopulated(kpNum, fluxNum, wsNum, wdNum);
+
     return {
         time: new Date().toISOString(),
-        kp: Number(kpVal).toFixed(2),
+        kp: kpNum.toFixed(2),
         flare: flareVal,
-        xrayFlux: Number(xrayFlux).toExponential(2),
-        solarWindSpeed: Math.round(Number(windSpeed) || 410),
-        solarWindDensity: Number(windDensity) || 5.2,
-        nextPredictedKp: latestObservationalData.nextPredictedKp || '',
-        nextPredictedTime: latestObservationalData.nextPredictedTime || '',
-        flareProb: latestObservationalData.flareProbText || '',
+        xrayFlux: fluxNum.toExponential(2),
+        solarWindSpeed: wsNum,
+        solarWindDensity: wdNum,
+        nextPredictedKp: latestObservationalData.nextPredictedKp,
+        nextPredictedTime: latestObservationalData.nextPredictedTime,
+        flareProb: latestObservationalData.flareProbText,
         bz: latestObservationalData.bz,
-        noaaMClassProb: latestObservationalData.noaaMClassProb,
-        noaaMaxForecastKp: latestObservationalData.noaaMaxForecastKp,
+        noaaMClassProb: latestObservationalData.noaaMClassProb ?? probs.flareProb,
+        noaaMaxForecastKp: latestObservationalData.noaaMaxForecastKp ?? Number(probs.kpEstPeak),
         forecastSlots: kpForecastSlots,
         isAlert: isAlertTrigger
     };
@@ -537,9 +556,12 @@ async function fetchDirectNoaaFallback(isTick = false) {
                 if (slots.length > 0) {
                     kpForecastSlots = slots.slice(-24);
                     latestObservationalData.noaaMaxForecastKp = Math.max(...kpForecastSlots.slice(-8).map(s => s.kp));
-                    const nextPred = slots.find(s => s.kind === 'predicted');
+                    const nextPred =
+                        slots.find(s => s.kind === 'predicted') ||
+                        slots.find(s => s.kind === 'estimated') ||
+                        slots[slots.length - 1];
                     if (nextPred) {
-                        latestObservationalData.nextPredictedKp = String(nextPred.kp);
+                        latestObservationalData.nextPredictedKp = Number(nextPred.kp).toFixed(2);
                         latestObservationalData.nextPredictedTime = nextPred.timeTag;
                     }
                     anyFetched = true;
@@ -558,7 +580,7 @@ async function fetchDirectNoaaFallback(isTick = false) {
                 const rawX = latest.x_class_prob ?? latest.x_class_1d ?? latest.x1_class_prob ?? null;
                 if (rawM !== null && rawM !== '' && !isNaN(Number(rawM))) {
                     latestObservationalData.noaaMClassProb = Number(rawM);
-                    latestObservationalData.flareProbText = `M:${Number(rawM)}%`;
+                    latestObservationalData.flareProbText = `M:${Number(rawM)}% / X:${Number(rawX) || 0}%`;
                     anyFetched = true;
                 } else if (rawX !== null && rawX !== '' && !isNaN(Number(rawX))) {
                     latestObservationalData.flareProbText = `X:${Number(rawX)}%`;
@@ -567,6 +589,8 @@ async function fetchDirectNoaaFallback(isTick = false) {
             }
         }
     } catch (e) { console.warn('Direct NOAA flare prob fallback error:', e); }
+
+    ensureForecastFieldsPopulated(kpVal, flux, windSpeed, windDensity);
 
     if (anyFetched) {
         plannedFallbackActive = false;
@@ -723,6 +747,8 @@ async function syncFromSheetOnLoad(limit = LAST_ROWS_LIMIT, updateStatus = true)
                 }
             }
 
+            ensureForecastFieldsPopulated(latest.kp, latest.flux, latest.windSpeed, latest.windDensity);
+
             plannedFallbackActive = false;
             frozenProbabilities = null;
             updateUI({
@@ -749,7 +775,6 @@ async function syncFromSheetOnLoad(limit = LAST_ROWS_LIMIT, updateStatus = true)
     }
 }
 
-// Re-probes Sheet and Apps Script on every cycle so subsequent checks stay synced
 async function runSyncCycle() {
     if (isSimulationMode || isSyncing) return;
     isSyncing = true;
@@ -966,6 +991,8 @@ async function fetchData(isTick = false) {
         const fluxVal = Number(data.xrayFlux) || fluxFromFlareString(data.flare || 'B1.00');
         const windSpeedVal = parseFloat(data.solarWindSpeed) || 410;
         const windDensityVal = parseFloat(data.solarWindDensity) || 5.2;
+
+        ensureForecastFieldsPopulated(kpVal, fluxVal, windSpeedVal, windDensityVal);
 
         plannedAnchorState = {
             ...plannedAnchorState,
