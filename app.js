@@ -21,8 +21,7 @@ let isFetching = false;
 let isScheduledFallbackSyncing = false;
 let consecutiveBackendFailures = 0;
 let plannedFallbackActive = false;
-let plannedStepIndex = 0;
-let frozenProbabilities = null;
+let lastOnlineTimeMs = Date.now();
 let fallbackSyncTimer = null;
 
 let weatherChart = null;
@@ -53,7 +52,9 @@ let plannedAnchorState = {
     kp: 2.0,
     flux: 1e-7,
     windSpeed: 410,
-    windDensity: 5.2
+    windDensity: 5.2,
+    baseKpProb: 15,
+    baseFlareProb: 15
 };
 
 // --- DAILY PERSISTENCE & LOCAL STORAGE INITIALIZATION (Cache Buster v2) ---
@@ -79,17 +80,19 @@ if (savedVersion === STORAGE_VERSION && savedDate === todayUtcStr) {
         const savedQueue = localStorage.getItem('solar_offline_queue');
         if (savedQueue) offlineQueue = JSON.parse(savedQueue);
 
+        const savedLastOnline = localStorage.getItem('solar_last_online_ms');
+        if (savedLastOnline && !isNaN(Number(savedLastOnline))) {
+            lastOnlineTimeMs = Number(savedLastOnline);
+        }
+
         const savedPlanned = localStorage.getItem('solar_planned_snapshot');
         if (savedPlanned) {
             const parsedPlanned = JSON.parse(savedPlanned);
             if (parsedPlanned && parsedPlanned.state) {
                 plannedAnchorState = { ...plannedAnchorState, ...parsedPlanned.state };
             }
-            if (typeof parsedPlanned.step === 'number') {
-                plannedStepIndex = parsedPlanned.step;
-            }
-            if (parsedPlanned && parsedPlanned.probabilities) {
-                frozenProbabilities = parsedPlanned.probabilities;
+            if (parsedPlanned && parsedPlanned.lastOnlineTimeMs && !isNaN(Number(parsedPlanned.lastOnlineTimeMs))) {
+                lastOnlineTimeMs = Number(parsedPlanned.lastOnlineTimeMs);
             }
         }
     } catch (e) {
@@ -101,9 +104,29 @@ if (savedVersion === STORAGE_VERSION && savedDate === todayUtcStr) {
     localStorage.removeItem('solar_prev_flare');
     localStorage.removeItem('solar_offline_queue');
     localStorage.removeItem('solar_planned_snapshot');
+    localStorage.removeItem('solar_last_online_ms');
     localStorage.setItem('solar_storage_version', STORAGE_VERSION);
     localStorage.setItem('solar_date', todayUtcStr);
     telemetryHistory = [];
+}
+
+function markOnlineNow(tsMs = Date.now()) {
+    lastOnlineTimeMs = Number(tsMs) || Date.now();
+    try {
+        localStorage.setItem('solar_last_online_ms', String(lastOnlineTimeMs));
+    } catch (e) {
+        console.warn('Failed to persist lastOnlineTimeMs:', e);
+    }
+}
+
+function formatElapsedSinceLastOnline(elapsedMs) {
+    const totalSeconds = Math.max(0, Math.floor(elapsedMs / 1000));
+    const hours = Math.floor(totalSeconds / 3600);
+    const minutes = Math.floor((totalSeconds % 3600) / 60);
+    const seconds = totalSeconds % 60;
+    if (hours > 0) return `${hours}h ${minutes}m`;
+    if (minutes > 0) return `${minutes}m ${seconds}s`;
+    return `${seconds}s`;
 }
 
 function getBackendUrl() {
@@ -150,6 +173,9 @@ document.addEventListener('DOMContentLoaded', () => {
         plannedAnchorState.flux = Number(lastItem.flux) || plannedAnchorState.flux;
         plannedAnchorState.windSpeed = Number(lastItem.windSpeed) || plannedAnchorState.windSpeed;
         plannedAnchorState.windDensity = Number(lastItem.windDensity) || plannedAnchorState.windDensity;
+        if (lastItem.timestampMs && lastItem.timestampMs > lastOnlineTimeMs) {
+            lastOnlineTimeMs = lastItem.timestampMs;
+        }
     } else {
         updateUI({
             kp: plannedAnchorState.kp,
@@ -161,8 +187,7 @@ document.addEventListener('DOMContentLoaded', () => {
 
     if (!hasInternetConnection()) {
         showNoInternetBanner(true);
-        setConnectionStatus('offline', 'No Internet Connection — Scheduled Fallback');
-        activateAndSavePlannedSnapshot(false, true);
+        activateAndSaveTimeBasedOffline(false, true);
     } else {
         showNoInternetBanner(false);
     }
@@ -176,8 +201,8 @@ document.addEventListener('DOMContentLoaded', () => {
         const sec = now.getSeconds();
         if (sec % 5 === 0 && sec !== lastFetchedSecond) {
             lastFetchedSecond = sec;
-            if (!hasInternetConnection()) {
-                stepPlannedFallback(true);
+            if (!hasInternetConnection() || plannedFallbackActive) {
+                stepTimeBasedOffline(true);
             } else {
                 fetchData(true);
             }
@@ -237,7 +262,7 @@ async function runScheduledFallbackSync() {
     try {
         if (!hasInternetConnection()) {
             showNoInternetBanner(true);
-            setConnectionStatus('offline', 'No Internet — Scheduled Fallback');
+            activateAndSaveTimeBasedOffline(false, false);
             return;
         }
 
@@ -261,9 +286,8 @@ window.addEventListener('online', () => {
 
 window.addEventListener('offline', () => {
     showNoInternetBanner(true);
-    setConnectionStatus('offline', 'No Internet — Scheduled Fallback');
-    activateAndSavePlannedSnapshot(false, true);
-    showNotification('Connection lost — keeping last probabilities & syncing on schedule.', 'warn');
+    activateAndSaveTimeBasedOffline(false, true);
+    showNotification('Connection lost — following probability & elapsed time since last online.', 'warn');
 });
 
 function showNoInternetBanner(show) {
@@ -355,26 +379,87 @@ function parseCsvRow(line) {
     return result;
 }
 
-function ensureForecastFieldsPopulated(kpVal, xrayFlux, windSpeed, windDensity) {
-    const probs = frozenProbabilities || calculateProbabilities(windSpeed, windDensity, xrayFlux, kpVal);
-    if (!latestObservationalData.nextPredictedKp) {
-        latestObservationalData.nextPredictedKp = String(probs.kpEstPeak || Number(kpVal).toFixed(2));
+// Subtracts lastOnlineTimeMs from Date.now() and advances scheduled Kp, flare & probabilities
+function computeTimeBasedOfflineState(nowMs = Date.now()) {
+    const elapsedMs = Math.max(0, nowMs - lastOnlineTimeMs);
+    const elapsedHours = elapsedMs / 3600000;
+    const elapsedLabel = formatElapsedSinceLastOnline(elapsedMs);
+    const lastOnlineIso = new Date(lastOnlineTimeMs).toISOString().replace('T', ' ').slice(0, 19) + ' UTC';
+
+    const baseKp = Number(plannedAnchorState.kp) || 2.0;
+    const baseFlux = Number(plannedAnchorState.flux) || 1e-7;
+    const baseWindSpeed = Number(plannedAnchorState.windSpeed) || 410;
+    const baseWindDensity = Number(plannedAnchorState.windDensity) || 5.2;
+    const baseKpProb = Number(plannedAnchorState.baseKpProb) || 15;
+    const baseFlareProb = Number(plannedAnchorState.baseFlareProb) || 15;
+
+    // Look up scheduled Kp slot nearest to (lastOnlineTimeMs + elapsedMs) if available
+    let scheduledKpTarget = null;
+    if (Array.isArray(kpForecastSlots) && kpForecastSlots.length > 0) {
+        let bestSlot = kpForecastSlots[0];
+        let bestDiff = Math.abs(bestSlot.timestampMs - nowMs);
+        for (let i = 1; i < kpForecastSlots.length; i++) {
+            const diff = Math.abs(kpForecastSlots[i].timestampMs - nowMs);
+            if (diff < bestDiff) {
+                bestDiff = diff;
+                bestSlot = kpForecastSlots[i];
+            }
+        }
+        if (bestSlot && !isNaN(bestSlot.kp)) {
+            scheduledKpTarget = Number(bestSlot.kp);
+        }
     }
-    if (!latestObservationalData.nextPredictedTime) {
-        latestObservationalData.nextPredictedTime = new Date(Date.now() + 3 * 3600 * 1000).toISOString().replace('T', ' ').slice(0, 19) + ' UTC';
-    }
-    if (!latestObservationalData.flareProbText) {
-        latestObservationalData.flareProbText = `Flare Risk: ${probs.flareProb}%`;
-    }
-    return probs;
+
+    const cycleAngle = (elapsedHours / 3) * Math.PI * 2;
+    const scheduledKp = scheduledKpTarget !== null
+        ? Math.max(0, Math.min(9.0, Number(scheduledKpTarget.toFixed(2))))
+        : Math.max(0.67, Math.min(8.33, Number((baseKp + Math.sin(cycleAngle) * 0.75 * Math.min(1, elapsedHours / 3)).toFixed(2))));
+
+    // Flare probability & flux follow elapsed time since last online
+    const flareTrendShift = Math.round(Math.sin(cycleAngle * 0.75) * 12 * Math.min(1, elapsedHours / 2));
+    const scheduledFlareProb = Math.min(99, Math.max(5, baseFlareProb + flareTrendShift));
+    const scheduledKpProb = Math.min(98, Math.max(5, Math.round((baseKpProb * 0.65) + ((scheduledKp / 5.0) * 35))));
+
+    const fluxScale = Math.pow(10, ((scheduledFlareProb - 15) / 100) * 1.4);
+    const flux = Math.max(5e-8, Math.min(9e-5, baseFlux * fluxScale));
+    const windSpeed = Math.round(Math.max(320, Math.min(780, baseWindSpeed + (scheduledKp - baseKp) * 45)));
+    const windDensity = Number(Math.max(1.5, Math.min(18.0, baseWindDensity + Math.cos(cycleAngle) * 1.1)).toFixed(1));
+
+    const estPeakKp = Math.min(9.0, Math.max(scheduledKp, baseKp + 0.5)).toFixed(2);
+    const flareRiskClass = flux >= 1e-4 ? 'X-Class Active' : (scheduledFlareProb >= 40 ? 'M-Class Risk Elevated' : 'C-Class Baseline');
+
+    const probs = {
+        kpProb: scheduledKpProb,
+        kpEstPeak: estPeakKp,
+        kpEta: `Est. +${elapsedLabel} since last online (${lastOnlineIso})`,
+        flareProb: scheduledFlareProb,
+        flareRiskClass,
+        flareEta: `Est. Window +${elapsedLabel} from last online`
+    };
+
+    latestObservationalData.nextPredictedKp = scheduledKp.toFixed(2);
+    latestObservationalData.nextPredictedTime = `+${elapsedLabel} (Last Online: ${lastOnlineIso})`;
+    latestObservationalData.flareProbText = `Est Flare: ${scheduledFlareProb}% (+${elapsedLabel})`;
+
+    return {
+        elapsedMs,
+        elapsedHours,
+        elapsedLabel,
+        lastOnlineIso,
+        kp: scheduledKp,
+        flux,
+        windSpeed,
+        windDensity,
+        probs
+    };
 }
 
-function buildPayloadFromCurrent(kpVal, flareVal, xrayFlux, windSpeed, windDensity, isAlertTrigger = false) {
+function buildPayloadFromCurrent(kpVal, flareVal, xrayFlux, windSpeed, windDensity, isAlertTrigger = false, probsOverride = null) {
     const fluxNum = Number(xrayFlux) || 1e-7;
     const kpNum = Number(kpVal) || 2.0;
     const wsNum = Math.round(Number(windSpeed) || 410);
     const wdNum = Number(windDensity) || 5.2;
-    const probs = ensureForecastFieldsPopulated(kpNum, fluxNum, wsNum, wdNum);
+    const probs = probsOverride || calculateProbabilities(wsNum, wdNum, fluxNum, kpNum);
 
     return {
         time: new Date().toISOString(),
@@ -383,9 +468,9 @@ function buildPayloadFromCurrent(kpVal, flareVal, xrayFlux, windSpeed, windDensi
         xrayFlux: fluxNum.toExponential(2),
         solarWindSpeed: wsNum,
         solarWindDensity: wdNum,
-        nextPredictedKp: latestObservationalData.nextPredictedKp,
-        nextPredictedTime: latestObservationalData.nextPredictedTime,
-        flareProb: latestObservationalData.flareProbText,
+        nextPredictedKp: latestObservationalData.nextPredictedKp || String(probs.kpEstPeak || kpNum.toFixed(2)),
+        nextPredictedTime: latestObservationalData.nextPredictedTime || new Date(Date.now() + 3 * 3600 * 1000).toISOString(),
+        flareProb: latestObservationalData.flareProbText || `Est Flare: ${probs.flareProb}%`,
         bz: latestObservationalData.bz,
         noaaMClassProb: latestObservationalData.noaaMClassProb ?? probs.flareProb,
         noaaMaxForecastKp: latestObservationalData.noaaMaxForecastKp ?? Number(probs.kpEstPeak),
@@ -400,72 +485,68 @@ function enqueueBackendPayload(payload) {
     localStorage.setItem('solar_offline_queue', JSON.stringify(offlineQueue));
 }
 
-function savePlannedSnapshot(stateObj, stepIdx, probsObj) {
+function saveOfflineSnapshot(stateObj, probsObj) {
     try {
         localStorage.setItem('solar_planned_snapshot', JSON.stringify({
             savedAt: new Date().toISOString(),
-            step: stepIdx,
+            lastOnlineTimeMs,
             state: stateObj,
             probabilities: probsObj
         }));
     } catch (e) {
-        console.warn('Failed to save planned snapshot:', e);
+        console.warn('Failed to save offline snapshot:', e);
     }
 }
 
-function computePlannedTelemetrySample(step) {
-    const phase = step * 0.25;
-    const kpWave = Math.sin(phase) * 0.65;
-    const kp = Math.max(0.67, Math.min(8.33, Number((plannedAnchorState.kp + kpWave).toFixed(2))));
-
-    const windSpeed = Math.round(Math.max(320, Math.min(780, plannedAnchorState.windSpeed + Math.sin(phase * 0.7) * 35)));
-    const windDensity = Number(Math.max(1.5, Math.min(18.0, plannedAnchorState.windDensity + Math.cos(phase * 0.6) * 1.2)).toFixed(1));
-
-    const fluxFactor = Math.pow(10, Math.sin(phase * 0.45) * 0.45);
-    const flux = Math.max(5e-8, Math.min(8e-5, plannedAnchorState.flux * fluxFactor));
-
-    return { kp, flux, windSpeed, windDensity };
-}
-
-function activateAndSavePlannedSnapshot(isTick = false, notify = true) {
+function activateAndSaveTimeBasedOffline(isTick = false, notify = true) {
     const firstActivation = !plannedFallbackActive;
     plannedFallbackActive = true;
 
-    if (!frozenProbabilities) {
-        const baseKp = parseFloat(document.getElementById('current-kp')?.textContent) || plannedAnchorState.kp;
-        const baseWind = parseFloat(document.getElementById('solar-wind-speed')?.textContent) || plannedAnchorState.windSpeed;
-        frozenProbabilities = calculateProbabilities(baseWind, plannedAnchorState.windDensity, plannedAnchorState.flux, baseKp);
-    }
-
-    const sample = computePlannedTelemetrySample(plannedStepIndex);
-    savePlannedSnapshot(sample, plannedStepIndex, frozenProbabilities);
+    const offlineState = computeTimeBasedOfflineState(Date.now());
+    saveOfflineSnapshot({
+        kp: offlineState.kp,
+        flux: offlineState.flux,
+        windSpeed: offlineState.windSpeed,
+        windDensity: offlineState.windDensity,
+        baseKpProb: offlineState.probs.kpProb,
+        baseFlareProb: offlineState.probs.flareProb
+    }, offlineState.probs);
 
     updateUI({
-        kp: sample.kp,
-        xrayFlux: sample.flux,
-        solarWindSpeed: sample.windSpeed,
-        solarWindDensity: sample.windDensity
-    }, isTick, frozenProbabilities);
+        kp: offlineState.kp,
+        xrayFlux: offlineState.flux,
+        solarWindSpeed: offlineState.windSpeed,
+        solarWindDensity: offlineState.windDensity
+    }, isTick, offlineState.probs);
 
-    const flareStr = calculateDetailedFlare(sample.flux);
-    enqueueBackendPayload(buildPayloadFromCurrent(sample.kp, flareStr, sample.flux, sample.windSpeed, sample.windDensity, false));
+    const flareStr = calculateDetailedFlare(offlineState.flux);
+    enqueueBackendPayload(
+        buildPayloadFromCurrent(
+            offlineState.kp,
+            flareStr,
+            offlineState.flux,
+            offlineState.windSpeed,
+            offlineState.windDensity,
+            false,
+            offlineState.probs
+        )
+    );
 
     setConnectionStatus(
         hasInternetConnection() ? 'sim' : 'offline',
-        'Planned Fallback (Scheduled Sync)'
+        `Offline Est. (+${offlineState.elapsedLabel} since last online)`
     );
 
     if (notify && firstActivation) {
         showNotification(
-            'Fallback active — probabilities frozen & queued to sync on schedule.',
+            `Offline/Fallback mode: tracking +${offlineState.elapsedLabel} since last online using scheduled flare/Kp.`,
             'warn'
         );
     }
 }
 
-function stepPlannedFallback(isTick = true) {
-    plannedStepIndex += 1;
-    activateAndSavePlannedSnapshot(isTick, false);
+function stepTimeBasedOffline(isTick = true) {
+    activateAndSaveTimeBasedOffline(isTick, false);
 }
 
 async function fetchDirectNoaaFallback(isTick = false) {
@@ -590,17 +671,18 @@ async function fetchDirectNoaaFallback(isTick = false) {
         }
     } catch (e) { console.warn('Direct NOAA flare prob fallback error:', e); }
 
-    ensureForecastFieldsPopulated(kpVal, flux, windSpeed, windDensity);
-
     if (anyFetched) {
+        markOnlineNow(Date.now());
         plannedFallbackActive = false;
-        frozenProbabilities = null;
+        const freshProbs = calculateProbabilities(windSpeed, windDensity, flux, kpVal);
         plannedAnchorState = {
             ...plannedAnchorState,
             kp: kpVal,
             flux,
             windSpeed,
-            windDensity
+            windDensity,
+            baseKpProb: freshProbs.kpProb,
+            baseFlareProb: freshProbs.flareProb
         };
 
         updateUI({
@@ -611,7 +693,7 @@ async function fetchDirectNoaaFallback(isTick = false) {
         }, isTick);
 
         const flareStr = calculateDetailedFlare(flux);
-        enqueueBackendPayload(buildPayloadFromCurrent(kpVal, flareStr, flux, windSpeed, windDensity, false));
+        enqueueBackendPayload(buildPayloadFromCurrent(kpVal, flareStr, flux, windSpeed, windDensity, false, freshProbs));
         return true;
     }
 
@@ -621,8 +703,7 @@ async function fetchDirectNoaaFallback(isTick = false) {
 async function syncFromSheetOnLoad(limit = LAST_ROWS_LIMIT, updateStatus = true) {
     if (!hasInternetConnection()) {
         showNoInternetBanner(true);
-        setConnectionStatus('offline', 'No Internet — Scheduled Fallback');
-        activateAndSavePlannedSnapshot(false, true);
+        activateAndSaveTimeBasedOffline(false, true);
         return false;
     }
 
@@ -711,12 +792,15 @@ async function syncFromSheetOnLoad(limit = LAST_ROWS_LIMIT, updateStatus = true)
             if (latest.nextPredictedTime) latestObservationalData.nextPredictedTime = latest.nextPredictedTime;
             if (latest.flareProbText) latestObservationalData.flareProbText = latest.flareProbText;
 
+            const currentProbs = calculateProbabilities(latest.windSpeed, latest.windDensity, latest.flux, latest.kp);
             plannedAnchorState = {
                 ...plannedAnchorState,
                 kp: latest.kp,
                 flux: latest.flux,
                 windSpeed: latest.windSpeed,
-                windDensity: latest.windDensity
+                windDensity: latest.windDensity,
+                baseKpProb: currentProbs.kpProb,
+                baseFlareProb: currentProbs.flareProb
             };
 
             if (latest.extra) {
@@ -747,10 +831,8 @@ async function syncFromSheetOnLoad(limit = LAST_ROWS_LIMIT, updateStatus = true)
                 }
             }
 
-            ensureForecastFieldsPopulated(latest.kp, latest.flux, latest.windSpeed, latest.windDensity);
-
+            markOnlineNow(latest.timestampMs > 0 ? Math.max(latest.timestampMs, Date.now()) : Date.now());
             plannedFallbackActive = false;
-            frozenProbabilities = null;
             updateUI({
                 kp: latest.kp,
                 xrayFlux: latest.flux,
@@ -782,8 +864,7 @@ async function runSyncCycle() {
     try {
         if (!hasInternetConnection()) {
             showNoInternetBanner(true);
-            setConnectionStatus('offline', 'No Internet — Scheduled Fallback');
-            activateAndSavePlannedSnapshot(false, true);
+            activateAndSaveTimeBasedOffline(false, true);
             return;
         }
 
@@ -797,7 +878,7 @@ async function runSyncCycle() {
         } else if (!sheetOk) {
             const noaaOk = await fetchDirectNoaaFallback(false);
             if (!noaaOk && consecutiveBackendFailures >= FAILURE_THRESHOLD) {
-                activateAndSavePlannedSnapshot(false, true);
+                activateAndSaveTimeBasedOffline(false, true);
             }
         }
     } finally {
@@ -918,8 +999,7 @@ async function fetchData(isTick = false) {
     try {
         if (!hasInternetConnection()) {
             showNoInternetBanner(true);
-            setConnectionStatus('offline', 'No Internet — Scheduled Fallback');
-            activateAndSavePlannedSnapshot(isTick, true);
+            activateAndSaveTimeBasedOffline(isTick, true);
             return false;
         }
 
@@ -948,7 +1028,7 @@ async function fetchData(isTick = false) {
         consecutiveBackendFailures = 0;
         backendWasDown = false;
         plannedFallbackActive = false;
-        frozenProbabilities = null;
+        markOnlineNow(Date.now());
 
         if (recovered) {
             showNotification('Connection synced — live telemetry & probabilities restored.', 'success');
@@ -992,14 +1072,15 @@ async function fetchData(isTick = false) {
         const windSpeedVal = parseFloat(data.solarWindSpeed) || 410;
         const windDensityVal = parseFloat(data.solarWindDensity) || 5.2;
 
-        ensureForecastFieldsPopulated(kpVal, fluxVal, windSpeedVal, windDensityVal);
-
+        const currentProbs = calculateProbabilities(windSpeedVal, windDensityVal, fluxVal, kpVal);
         plannedAnchorState = {
             ...plannedAnchorState,
             kp: kpVal,
             flux: fluxVal,
             windSpeed: windSpeedVal,
-            windDensity: windDensityVal
+            windDensity: windDensityVal,
+            baseKpProb: currentProbs.kpProb,
+            baseFlareProb: currentProbs.flareProb
         };
 
         showNoInternetBanner(false);
@@ -1018,8 +1099,7 @@ async function fetchData(isTick = false) {
 
         if (!hasInternetConnection()) {
             showNoInternetBanner(true);
-            setConnectionStatus('offline', 'No Internet — Scheduled Fallback');
-            activateAndSavePlannedSnapshot(isTick, true);
+            activateAndSaveTimeBasedOffline(isTick, true);
             return false;
         }
 
@@ -1028,10 +1108,8 @@ async function fetchData(isTick = false) {
             const noaaOk = await fetchDirectNoaaFallback(isTick);
             if (noaaOk) {
                 setConnectionStatus('sim', 'NOAA Fallback — Scheduled Sync');
-            } else if (telemetryHistory.length > 0) {
-                setConnectionStatus('live', 'Sheet Synced (Backend Retrying)');
             } else {
-                activateAndSavePlannedSnapshot(isTick, true);
+                activateAndSaveTimeBasedOffline(isTick, true);
             }
         }
         return false;
@@ -1051,7 +1129,6 @@ function toggleSimulationMode() {
     } else {
         if (btn) btn.innerHTML = '<i class="fa-solid fa-sliders"></i> Simulation Mode';
         plannedFallbackActive = false;
-        frozenProbabilities = null;
         consecutiveBackendFailures = 0;
         runSyncCycle();
     }
@@ -1237,7 +1314,7 @@ function updateUI(data, isTick = true, probsOverride = null) {
         localStorage.setItem('solar_date', new Date().toISOString().slice(0, 10));
     }
 
-    const probs = probsOverride || frozenProbabilities || calculateProbabilities(windSpeed, windDensity, flux, currentKp);
+    const probs = probsOverride || calculateProbabilities(windSpeed, windDensity, flux, currentKp);
 
     const kpEl = document.getElementById('current-kp');
     if (kpEl) kpEl.textContent = currentKp.toFixed(2);
@@ -1274,8 +1351,8 @@ function updateUI(data, isTick = true, probsOverride = null) {
     const probFlareEta = document.getElementById('prob-flare-eta');
     if (probFlareEta) probFlareEta.textContent = `${probs.flareRiskClass} | Window: ${probs.flareEta}`;
 
-    updateProbChart(probs, Boolean(probsOverride || frozenProbabilities));
-    updateForecastCharts(currentKp, flux, probs, Boolean(probsOverride || frozenProbabilities));
+    updateProbChart(probs, Boolean(probsOverride || plannedFallbackActive));
+    updateForecastCharts(currentKp, flux, probs, Boolean(probsOverride || plannedFallbackActive));
     updateChartDisplay();
 }
 
@@ -1344,20 +1421,31 @@ function initProbChart() {
     });
 }
 
-function updateProbChart(probs, isFrozen = false) {
+function updateProbChart(probs, isOfflineEst = false) {
     if (!probSummaryChart || !probs) return;
 
     const kpBase = Number(probs.kpProb) || 0;
     const flareBase = Number(probs.flareProb) || 0;
 
-    if (isFrozen) {
-        probSummaryChart.data.datasets[0].data = [kpBase, kpBase, kpBase, kpBase];
-        probSummaryChart.data.datasets[1].data = [flareBase, flareBase, flareBase, flareBase];
+    if (isOfflineEst) {
+        const elapsedLabel = formatElapsedSinceLastOnline(Date.now() - lastOnlineTimeMs);
+        probSummaryChart.data.datasets[0].data = [
+            kpBase,
+            Math.min(98, Math.max(5, Math.round(kpBase * 0.95))),
+            Math.min(98, Math.max(5, Math.round(kpBase * 0.9))),
+            Math.min(98, Math.max(5, Math.round(kpBase * 0.85)))
+        ];
+        probSummaryChart.data.datasets[1].data = [
+            flareBase,
+            Math.min(99, Math.max(5, Math.round(flareBase * 0.95))),
+            Math.min(99, Math.max(5, Math.round(flareBase * 0.9))),
+            Math.min(99, Math.max(5, Math.round(flareBase * 0.85)))
+        ];
         probSummaryChart.update();
 
         const noteEl = document.getElementById('prob-chart-note');
         if (noteEl) {
-            noteEl.textContent = `Frozen last known probabilities: Kp ${kpBase}% | Flare ${flareBase}%`;
+            noteEl.textContent = `Offline est. (+${elapsedLabel} since last online): Kp ${kpBase}% | Flare ${flareBase}%`;
         }
         return;
     }
@@ -1470,20 +1558,37 @@ function initForecastCharts() {
     }
 }
 
-function updateForecastCharts(currentKp, flux, probs, isFrozen = false) {
+function updateForecastCharts(currentKp, flux, probs, isOfflineEst = false) {
     const horizons = [1, 2, 3, 6, 9, 12];
     const flareStr = calculateDetailedFlare(flux);
+    const elapsedLabel = formatElapsedSinceLastOnline(Date.now() - lastOnlineTimeMs);
 
-    if (kpForecastChart && !isFrozen) {
-        const kpMeta = horizons.map(h => getClosestKpForecastForOffsetHours(h));
-        kpForecastChart.data.labels = horizons.map((h, idx) => `+${h}h (${kpMeta[idx].windowLabel})`);
-        kpForecastChart.data.datasets[0].data = kpMeta.map(m => Number(m.kp.toFixed(2)));
-        kpForecastChart.data.datasets[0].slotMeta = kpMeta;
-        kpForecastChart.update();
+    if (kpForecastChart) {
+        if (isOfflineEst) {
+            const kpMeta = horizons.map(h => ({
+                kp: Math.min(9.0, Math.max(0, currentKp + ((h - 1) * 0.05))),
+                windowLabel: `off+${elapsedLabel}`
+            }));
+            kpForecastChart.data.labels = horizons.map((h, idx) => `+${h}h (${kpMeta[idx].windowLabel})`);
+            kpForecastChart.data.datasets[0].data = kpMeta.map(m => Number(m.kp.toFixed(2)));
+            kpForecastChart.data.datasets[0].slotMeta = kpMeta;
+            kpForecastChart.update();
 
-        const kpNote = document.getElementById('kp-forecast-note');
-        if (kpNote) {
-            kpNote.textContent = `Closest data: 3h blocks | Current Kp ${currentKp.toFixed(2)}`;
+            const kpNote = document.getElementById('kp-forecast-note');
+            if (kpNote) {
+                kpNote.textContent = `Offline est. (+${elapsedLabel} since last online) | Kp ${currentKp.toFixed(2)}`;
+            }
+        } else {
+            const kpMeta = horizons.map(h => getClosestKpForecastForOffsetHours(h));
+            kpForecastChart.data.labels = horizons.map((h, idx) => `+${h}h (${kpMeta[idx].windowLabel})`);
+            kpForecastChart.data.datasets[0].data = kpMeta.map(m => Number(m.kp.toFixed(2)));
+            kpForecastChart.data.datasets[0].slotMeta = kpMeta;
+            kpForecastChart.update();
+
+            const kpNote = document.getElementById('kp-forecast-note');
+            if (kpNote) {
+                kpNote.textContent = `Closest data: 3h blocks | Current Kp ${currentKp.toFixed(2)}`;
+            }
         }
     }
 
@@ -1491,7 +1596,7 @@ function updateForecastCharts(currentKp, flux, probs, isFrozen = false) {
         const flareMeta = horizons.map(h => ({
             prob: probs.flareProb,
             flareClass: flareStr,
-            windowLabel: isFrozen ? 'frozen' : (h <= 24 ? '24h window' : 'closest window')
+            windowLabel: isOfflineEst ? `off+${elapsedLabel}` : (h <= 24 ? '24h window' : 'closest window')
         }));
         flareForecastChart.data.labels = horizons.map((h, idx) => `+${h}h (${flareMeta[idx].windowLabel})`);
         flareForecastChart.data.datasets[0].data = flareMeta.map(m => m.prob);
@@ -1500,8 +1605,8 @@ function updateForecastCharts(currentKp, flux, probs, isFrozen = false) {
 
         const flareNote = document.getElementById('flare-forecast-note');
         if (flareNote) {
-            flareNote.textContent = isFrozen
-                ? `Frozen last known flare probability (${probs.flareProb}%)`
+            flareNote.textContent = isOfflineEst
+                ? `Offline est. (+${elapsedLabel} since last online): Flare prob ${probs.flareProb}%`
                 : `Closest data: 24h window (${probs.flareProb}%) | Current Flare ${flareStr}`;
         }
     }
