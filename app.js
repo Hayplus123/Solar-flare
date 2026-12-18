@@ -11,8 +11,8 @@ const GAS_ALERT_URL = 'https://script.google.com/macros/s/AKfycbys99AC4kvUTWytVr
 // Columns: A=Timestamp, B=Kp, C=Flare, D=X-Ray Flux (W/m²), E=WindSpeed, F=WindDensity, G=Next Predicted Kp, H=Predicted Kp Time (UTC), I=Flare Prob, J=Forecast JSON
 const SHEET_CSV_URL = 'https://docs.google.com/spreadsheets/d/1uVUNHmMixQ4FHuhcjaZVHm2jGaB7an5TQ04h72rzCXA/gviz/tq?tqx=out:csv&sheet=Telemetry_Logs';
 const LAST_ROWS_LIMIT = 100;
-const FAILURE_THRESHOLD = 2;
-const FALLBACK_SYNC_INTERVAL_MS = 30000; // Scheduled fallback sync every 30s
+const FAILURE_THRESHOLD = 3;
+const FALLBACK_SYNC_INTERVAL_MS = 30000;
 
 let isSimulationMode = false;
 let backendWasDown = false;
@@ -170,14 +170,14 @@ document.addEventListener('DOMContentLoaded', () => {
     runSyncCycle();
     startScheduledFallbackSync();
 
-    // Precision 5-Second Aligned Ticker: calls backend or advances planned telemetry every 5s
+    // Precision 5-Second Aligned Ticker: always attempts live fetch when online; advances planned fallback if offline/in fallback
     let lastFetchedSecond = -1;
     setInterval(() => {
         const now = new Date();
         const sec = now.getSeconds();
         if (sec % 5 === 0 && sec !== lastFetchedSecond) {
             lastFetchedSecond = sec;
-            if (!hasInternetConnection() || plannedFallbackActive) {
+            if (!hasInternetConnection()) {
                 stepPlannedFallback(true);
             } else {
                 fetchData(true);
@@ -189,6 +189,8 @@ document.addEventListener('DOMContentLoaded', () => {
     if (refreshBtn) {
         refreshBtn.addEventListener('click', async () => {
             refreshBtn.innerHTML = '<i class="fa-solid fa-rotate fa-spin"></i>';
+            consecutiveBackendFailures = 0;
+            plannedFallbackActive = false;
             await runSyncCycle();
             refreshBtn.innerHTML = '<i class="fa-solid fa-rotate"></i>';
         });
@@ -222,7 +224,6 @@ document.addEventListener('DOMContentLoaded', () => {
     });
 });
 
-// Scheduled fallback sync runner (runs every FALLBACK_SYNC_INTERVAL_MS)
 function startScheduledFallbackSync() {
     if (fallbackSyncTimer) clearInterval(fallbackSyncTimer);
     fallbackSyncTimer = setInterval(() => {
@@ -254,7 +255,8 @@ async function runScheduledFallbackSync() {
 window.addEventListener('online', () => {
     showNoInternetBanner(false);
     setConnectionStatus('live', 'Online — Syncing...');
-    showNotification('Connection restored — syncing queued fallback telemetry...', 'info');
+    consecutiveBackendFailures = 0;
+    showNotification('Connection restored — syncing telemetry...', 'info');
     runScheduledFallbackSync();
 });
 
@@ -406,7 +408,6 @@ function computePlannedTelemetrySample(step) {
     return { kp, flux, windSpeed, windDensity };
 }
 
-// Preserves real probabilities without synthetic mutation while advancing planned telemetry
 function activateAndSavePlannedSnapshot(isTick = false, notify = true) {
     const firstActivation = !plannedFallbackActive;
     plannedFallbackActive = true;
@@ -448,7 +449,6 @@ function stepPlannedFallback(isTick = true) {
     activateAndSavePlannedSnapshot(isTick, false);
 }
 
-// Direct NOAA fallback when Apps Script & Sheet fail but direct public endpoints are reachable
 async function fetchDirectNoaaFallback(isTick = false) {
     let kpVal = plannedAnchorState.kp;
     let flux = plannedAnchorState.flux;
@@ -591,11 +591,9 @@ async function fetchDirectNoaaFallback(isTick = false) {
         return true;
     }
 
-    activateAndSavePlannedSnapshot(isTick, true);
     return false;
 }
 
-// Pulls history & forecast rows from the Google Sheet CSV
 async function syncFromSheetOnLoad(limit = LAST_ROWS_LIMIT, updateStatus = true) {
     if (!hasInternetConnection()) {
         showNoInternetBanner(true);
@@ -605,7 +603,7 @@ async function syncFromSheetOnLoad(limit = LAST_ROWS_LIMIT, updateStatus = true)
     }
 
     try {
-        const response = await fetch(SHEET_CSV_URL, { cache: 'no-store' });
+        const response = await fetch(`${SHEET_CSV_URL}&_=${Date.now()}`, { cache: 'no-store' });
         if (!response.ok) throw new Error('Sheet CSV HTTP error ' + response.status);
 
         const csvText = await response.text();
@@ -673,9 +671,9 @@ async function syncFromSheetOnLoad(limit = LAST_ROWS_LIMIT, updateStatus = true)
             updateChartDisplay();
 
             const latest = lastRows[lastRows.length - 1];
-            latestObservationalData.nextPredictedKp = latest.nextPredictedKp;
-            latestObservationalData.nextPredictedTime = latest.nextPredictedTime;
-            latestObservationalData.flareProbText = latest.flareProbText;
+            if (latest.nextPredictedKp) latestObservationalData.nextPredictedKp = latest.nextPredictedKp;
+            if (latest.nextPredictedTime) latestObservationalData.nextPredictedTime = latest.nextPredictedTime;
+            if (latest.flareProbText) latestObservationalData.flareProbText = latest.flareProbText;
 
             plannedAnchorState = {
                 ...plannedAnchorState,
@@ -686,15 +684,17 @@ async function syncFromSheetOnLoad(limit = LAST_ROWS_LIMIT, updateStatus = true)
             };
 
             if (latest.extra) {
-                if (latest.extra.bz !== undefined) latestObservationalData.bz = parseFloat(latest.extra.bz) || 0;
-                if (latest.extra.noaaMClassProb !== undefined && latest.extra.noaaMClassProb !== null) {
+                if (latest.extra.bz !== undefined && latest.extra.bz !== null && !isNaN(parseFloat(latest.extra.bz))) {
+                    latestObservationalData.bz = parseFloat(latest.extra.bz);
+                }
+                if (latest.extra.noaaMClassProb !== undefined && latest.extra.noaaMClassProb !== null && !isNaN(parseInt(latest.extra.noaaMClassProb, 10))) {
                     latestObservationalData.noaaMClassProb = parseInt(latest.extra.noaaMClassProb, 10);
                 }
-                if (latest.extra.noaaMaxForecastKp !== undefined && latest.extra.noaaMaxForecastKp !== null) {
+                if (latest.extra.noaaMaxForecastKp !== undefined && latest.extra.noaaMaxForecastKp !== null && !isNaN(parseFloat(latest.extra.noaaMaxForecastKp))) {
                     latestObservationalData.noaaMaxForecastKp = parseFloat(latest.extra.noaaMaxForecastKp);
                 }
                 if (Array.isArray(latest.extra.forecastSlots) && latest.extra.forecastSlots.length > 0) {
-                    kpForecastSlots = latest.extra.forecastSlots
+                    const validSlots = latest.extra.forecastSlots
                         .map(s => {
                             const ms = new Date(String(s.timeTag || '').replace(' ', 'T') + (String(s.timeTag || '').includes('Z') ? '' : 'Z')).getTime();
                             return {
@@ -705,9 +705,13 @@ async function syncFromSheetOnLoad(limit = LAST_ROWS_LIMIT, updateStatus = true)
                             };
                         })
                         .filter(slot => slot.timestampMs > 0);
+                    if (validSlots.length > 0) {
+                        kpForecastSlots = validSlots;
+                    }
                 }
             }
 
+            plannedFallbackActive = false;
             frozenProbabilities = null;
             updateUI({
                 kp: latest.kp,
@@ -718,11 +722,11 @@ async function syncFromSheetOnLoad(limit = LAST_ROWS_LIMIT, updateStatus = true)
         }
 
         showNoInternetBanner(false);
-        if (updateStatus && !backendWasDown && !plannedFallbackActive) {
+        if (updateStatus) {
             setConnectionStatus('live', `Sheet Synced (Last ${Math.min(parsedRows.length, limit)} rows)`);
         }
 
-        if (offlineQueue.length > 0 && !backendWasDown) {
+        if (offlineQueue.length > 0) {
             await flushOfflineQueue(lastSheetTimestampMs);
         }
         return true;
@@ -733,7 +737,7 @@ async function syncFromSheetOnLoad(limit = LAST_ROWS_LIMIT, updateStatus = true)
     }
 }
 
-// Flow: App calls Apps Script -> Apps Script calls API -> logs to Spreadsheet & returns to App -> App syncs Spreadsheet
+// Re-probes Sheet and Apps Script on every cycle so subsequent checks stay synced
 async function runSyncCycle() {
     if (isSimulationMode || isSyncing) return;
     isSyncing = true;
@@ -754,14 +758,16 @@ async function runSyncCycle() {
         if (backendOk) {
             await syncFromSheetOnLoad(LAST_ROWS_LIMIT, false);
         } else if (!sheetOk) {
-            await fetchDirectNoaaFallback(false);
+            const noaaOk = await fetchDirectNoaaFallback(false);
+            if (!noaaOk && consecutiveBackendFailures >= FAILURE_THRESHOLD) {
+                activateAndSavePlannedSnapshot(false, true);
+            }
         }
     } finally {
         isSyncing = false;
     }
 }
 
-// Flush pending updates to Apps Script according to schedule when reachable
 async function flushOfflineQueue(sheetLastMs = 0) {
     if (offlineQueue.length === 0 || !hasInternetConnection()) return;
     const url = getBackendUrl();
@@ -792,7 +798,7 @@ async function flushOfflineQueue(sheetLastMs = 0) {
     }
 
     if (syncedCount > 0) {
-        showNotification(`Scheduled sync complete — sent ${syncedCount} fallback update(s).`, 'success');
+        showNotification(`Scheduled sync complete — sent ${syncedCount} queued update(s).`, 'success');
     }
 }
 
@@ -863,7 +869,6 @@ async function sendTestAlert() {
     }
 }
 
-// Calls Apps Script to fetch telemetry & probabilities; falls back only after consecutive failures
 async function fetchData(isTick = false) {
     if (isSimulationMode) {
         loadSimulationData(isTick);
@@ -915,19 +920,21 @@ async function fetchData(isTick = false) {
             }
         }
 
-        if (data.bz !== undefined) latestObservationalData.bz = parseFloat(data.bz) || 0;
-        if (data.noaaMClassProb !== undefined && data.noaaMClassProb !== null) {
+        if (data.bz !== undefined && data.bz !== null && !isNaN(parseFloat(data.bz))) {
+            latestObservationalData.bz = parseFloat(data.bz);
+        }
+        if (data.noaaMClassProb !== undefined && data.noaaMClassProb !== null && !isNaN(parseInt(data.noaaMClassProb, 10))) {
             latestObservationalData.noaaMClassProb = parseInt(data.noaaMClassProb, 10);
         }
-        if (data.noaaMaxForecastKp !== undefined && data.noaaMaxForecastKp !== null) {
+        if (data.noaaMaxForecastKp !== undefined && data.noaaMaxForecastKp !== null && !isNaN(parseFloat(data.noaaMaxForecastKp))) {
             latestObservationalData.noaaMaxForecastKp = parseFloat(data.noaaMaxForecastKp);
         }
-        if (data.nextPredictedKp !== undefined) latestObservationalData.nextPredictedKp = data.nextPredictedKp;
-        if (data.nextPredictedTime !== undefined) latestObservationalData.nextPredictedTime = data.nextPredictedTime;
-        if (data.flareProb !== undefined) latestObservationalData.flareProbText = data.flareProb;
+        if (data.nextPredictedKp) latestObservationalData.nextPredictedKp = data.nextPredictedKp;
+        if (data.nextPredictedTime) latestObservationalData.nextPredictedTime = data.nextPredictedTime;
+        if (data.flareProb) latestObservationalData.flareProbText = data.flareProb;
 
         if (Array.isArray(data.forecastSlots) && data.forecastSlots.length > 0) {
-            kpForecastSlots = data.forecastSlots
+            const validSlots = data.forecastSlots
                 .map(s => {
                     const ms = new Date(String(s.timeTag || '').replace(' ', 'T') + (String(s.timeTag || '').includes('Z') ? '' : 'Z')).getTime();
                     return {
@@ -938,6 +945,9 @@ async function fetchData(isTick = false) {
                     };
                 })
                 .filter(slot => slot.timestampMs > 0);
+            if (validSlots.length > 0) {
+                kpForecastSlots = validSlots;
+            }
         }
 
         const kpVal = parseFloat(data.kp) || 2.0;
@@ -977,10 +987,12 @@ async function fetchData(isTick = false) {
         if (consecutiveBackendFailures >= FAILURE_THRESHOLD) {
             backendWasDown = true;
             const noaaOk = await fetchDirectNoaaFallback(isTick);
-            if (!noaaOk) {
-                activateAndSavePlannedSnapshot(isTick, true);
-            } else {
+            if (noaaOk) {
                 setConnectionStatus('sim', 'NOAA Fallback — Scheduled Sync');
+            } else if (telemetryHistory.length > 0) {
+                setConnectionStatus('live', 'Sheet Synced (Backend Retrying)');
+            } else {
+                activateAndSavePlannedSnapshot(isTick, true);
             }
         }
         return false;
