@@ -607,37 +607,49 @@ async function syncFromSheetOnLoad(limit = LAST_ROWS_LIMIT, updateStatus = true)
         if (!response.ok) throw new Error('Sheet CSV HTTP error ' + response.status);
 
         const csvText = await response.text();
-        if (csvText.trim().startsWith('<!DOCTYPE') || csvText.trim().startsWith('<html')) {
-            throw new Error('Sheet CSV returned HTML instead of CSV');
+        const trimmedText = csvText.trim();
+        if (!trimmedText || trimmedText.startsWith('<!DOCTYPE') || trimmedText.startsWith('<html')) {
+            throw new Error('Sheet CSV returned empty or HTML response');
         }
 
-        const rows = csvText
-            .trim()
-            .split('\n')
-            .filter(line => line.trim().length > 0)
-            .map(parseCsvRow);
+        const rows = trimmedText
+            .split(/\r?\n/)
+            .map(line => line.trim())
+            .filter(line => line.length > 0)
+            .map(parseCsvRow)
+            .map(cols => cols.map(c => (typeof c === 'string' ? c.trim() : '')));
 
         const parsedRows = rows.slice(1)
-            .filter(r => r.length >= 4 && r[0] && r[1] !== undefined)
+            .filter(r => r.length >= 2 && r[0] !== '' && !/^error/i.test(r[0]))
             .map(r => {
                 const rawTime = r[0];
                 const d = new Date(rawTime);
                 const timestampMs = !isNaN(d.getTime()) ? d.getTime() : 0;
                 const timeStr = !isNaN(d.getTime())
                     ? d.toUTCString().slice(17, 25)
-                    : (rawTime.includes(':') ? rawTime.slice(0, 8) : '00:00:00');
+                    : (rawTime.includes(':') ? rawTime.slice(0, 8) : '');
 
-                const kp = parseFloat(r[1]);
-                const flareStr = r[2] || 'B7.49';
-                const parsedFlux = parseFloat(r[3]);
+                const rawKp = r[1] && !/^(nan|null|error|)$/i.test(r[1]) ? parseFloat(r[1]) : NaN;
+                const kp = !isNaN(rawKp) ? rawKp : plannedAnchorState.kp;
+
+                const flareStr = r[2] && !/^(nan|null|error)$/i.test(r[2]) ? r[2] : 'B7.49';
+                const parsedFlux = r[3] && !/^(nan|null|error)$/i.test(r[3]) ? parseFloat(r[3]) : NaN;
                 const flux = !isNaN(parsedFlux) && parsedFlux > 0
                     ? parsedFlux
                     : fluxFromFlareString(flareStr);
-                const windSpeed = parseFloat(r[4]) || 410;
-                const windDensity = parseFloat(r[5]) || 5.2;
+
+                const parsedWindSpeed = r[4] && !/^(nan|null|error)$/i.test(r[4]) ? parseFloat(r[4]) : NaN;
+                const windSpeed = !isNaN(parsedWindSpeed) && parsedWindSpeed > 0
+                    ? parsedWindSpeed
+                    : plannedAnchorState.windSpeed;
+
+                const parsedWindDensity = r[5] && !/^(nan|null|error)$/i.test(r[5]) ? parseFloat(r[5]) : NaN;
+                const windDensity = !isNaN(parsedWindDensity) && parsedWindDensity >= 0
+                    ? parsedWindDensity
+                    : plannedAnchorState.windDensity;
 
                 let extra = {};
-                if (r[9]) {
+                if (r[9] && r[9] !== '') {
                     try {
                         extra = JSON.parse(r[9]);
                     } catch (e) {
@@ -660,7 +672,7 @@ async function syncFromSheetOnLoad(limit = LAST_ROWS_LIMIT, updateStatus = true)
                     extra
                 };
             })
-            .filter(item => item.time !== '00:00:00' && !isNaN(item.kp) && item.kp >= 0 && item.kp <= 9.0);
+            .filter(item => item.time !== '' && !isNaN(item.kp) && item.kp >= 0 && item.kp <= 9.0);
 
         if (parsedRows.length > 0) {
             const lastRows = parsedRows.slice(-limit);
