@@ -12,17 +12,17 @@ const GAS_ALERT_URL = 'https://script.google.com/macros/s/AKfycbys99AC4kvUTWytVr
 const SHEET_CSV_URL = 'https://docs.google.com/spreadsheets/d/1uVUNHmMixQ4FHuhcjaZVHm2jGaB7an5TQ04h72rzCXA/gviz/tq?tqx=out:csv&sheet=Telemetry_Logs';
 const LAST_ROWS_LIMIT = 100;
 const FAILURE_THRESHOLD = 3;
-const FALLBACK_SYNC_INTERVAL_MS = 30000;
+const LIVE_POLL_INTERVAL_MS = 30000;
+const FETCH_TIMEOUT_MS = 12000;
 
 let isSimulationMode = false;
 let backendWasDown = false;
 let isSyncing = false;
 let isFetching = false;
-let isScheduledFallbackSyncing = false;
 let consecutiveBackendFailures = 0;
 let plannedFallbackActive = false;
 let lastOnlineTimeMs = Date.now();
-let fallbackSyncTimer = null;
+let livePollTimer = null;
 
 let weatherChart = null;
 let probSummaryChart = null;
@@ -110,6 +110,19 @@ if (savedVersion === STORAGE_VERSION && savedDate === todayUtcStr) {
     telemetryHistory = [];
 }
 
+async function fetchWithTimeout(url, options = {}, timeoutMs = FETCH_TIMEOUT_MS) {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), timeoutMs);
+    try {
+        return await fetch(url, {
+            ...options,
+            signal: controller.signal
+        });
+    } finally {
+        clearTimeout(timer);
+    }
+}
+
 function markOnlineNow(tsMs = Date.now()) {
     lastOnlineTimeMs = Number(tsMs) || Date.now();
     try {
@@ -193,21 +206,7 @@ document.addEventListener('DOMContentLoaded', () => {
     }
 
     runSyncCycle();
-    startScheduledFallbackSync();
-
-    let lastFetchedSecond = -1;
-    setInterval(() => {
-        const now = new Date();
-        const sec = now.getSeconds();
-        if (sec % 5 === 0 && sec !== lastFetchedSecond) {
-            lastFetchedSecond = sec;
-            if (!hasInternetConnection() || plannedFallbackActive) {
-                stepTimeBasedOffline(true);
-            } else {
-                fetchData(true);
-            }
-        }
-    }, 1000);
+    startLivePolling();
 
     const refreshBtn = document.getElementById('refresh-btn');
     if (refreshBtn) {
@@ -248,40 +247,27 @@ document.addEventListener('DOMContentLoaded', () => {
     });
 });
 
-function startScheduledFallbackSync() {
-    if (fallbackSyncTimer) clearInterval(fallbackSyncTimer);
-    fallbackSyncTimer = setInterval(() => {
-        runScheduledFallbackSync();
-    }, FALLBACK_SYNC_INTERVAL_MS);
-}
-
-async function runScheduledFallbackSync() {
-    if (isSimulationMode || isScheduledFallbackSyncing) return;
-    isScheduledFallbackSyncing = true;
-
-    try {
+function startLivePolling() {
+    if (livePollTimer) clearInterval(livePollTimer);
+    livePollTimer = setInterval(async () => {
+        if (isSimulationMode) return;
         if (!hasInternetConnection()) {
             showNoInternetBanner(true);
-            activateAndSaveTimeBasedOffline(false, false);
+            activateAndSaveTimeBasedOffline(true, false);
             return;
         }
-
-        if (offlineQueue.length > 0) {
-            await flushOfflineQueue(lastSheetTimestampMs);
-        }
-
-        await runSyncCycle();
-    } finally {
-        isScheduledFallbackSyncing = false;
-    }
+        await fetchData(false);
+        await syncFromSheetOnLoad(LAST_ROWS_LIMIT, true);
+    }, LIVE_POLL_INTERVAL_MS);
 }
 
 window.addEventListener('online', () => {
     showNoInternetBanner(false);
     setConnectionStatus('live', 'Online — Syncing...');
     consecutiveBackendFailures = 0;
+    plannedFallbackActive = false;
     showNotification('Connection restored — syncing telemetry...', 'info');
-    runScheduledFallbackSync();
+    runSyncCycle();
 });
 
 window.addEventListener('offline', () => {
@@ -379,7 +365,6 @@ function parseCsvRow(line) {
     return result;
 }
 
-// Subtracts lastOnlineTimeMs from Date.now() and advances scheduled Kp, flare & probabilities
 function computeTimeBasedOfflineState(nowMs = Date.now()) {
     const elapsedMs = Math.max(0, nowMs - lastOnlineTimeMs);
     const elapsedHours = elapsedMs / 3600000;
@@ -393,7 +378,6 @@ function computeTimeBasedOfflineState(nowMs = Date.now()) {
     const baseKpProb = Number(plannedAnchorState.baseKpProb) || 15;
     const baseFlareProb = Number(plannedAnchorState.baseFlareProb) || 15;
 
-    // Look up scheduled Kp slot nearest to (lastOnlineTimeMs + elapsedMs) if available
     let scheduledKpTarget = null;
     if (Array.isArray(kpForecastSlots) && kpForecastSlots.length > 0) {
         let bestSlot = kpForecastSlots[0];
@@ -415,7 +399,6 @@ function computeTimeBasedOfflineState(nowMs = Date.now()) {
         ? Math.max(0, Math.min(9.0, Number(scheduledKpTarget.toFixed(2))))
         : Math.max(0.67, Math.min(8.33, Number((baseKp + Math.sin(cycleAngle) * 0.75 * Math.min(1, elapsedHours / 3)).toFixed(2))));
 
-    // Flare probability & flux follow elapsed time since last online
     const flareTrendShift = Math.round(Math.sin(cycleAngle * 0.75) * 12 * Math.min(1, elapsedHours / 2));
     const scheduledFlareProb = Math.min(99, Math.max(5, baseFlareProb + flareTrendShift));
     const scheduledKpProb = Math.min(98, Math.max(5, Math.round((baseKpProb * 0.65) + ((scheduledKp / 5.0) * 35))));
@@ -545,10 +528,6 @@ function activateAndSaveTimeBasedOffline(isTick = false, notify = true) {
     }
 }
 
-function stepTimeBasedOffline(isTick = true) {
-    activateAndSaveTimeBasedOffline(isTick, false);
-}
-
 async function fetchDirectNoaaFallback(isTick = false) {
     let kpVal = plannedAnchorState.kp;
     let flux = plannedAnchorState.flux;
@@ -557,7 +536,7 @@ async function fetchDirectNoaaFallback(isTick = false) {
     let anyFetched = false;
 
     try {
-        const kpRes = await fetch(ENDPOINTS.kp, { cache: 'no-store' });
+        const kpRes = await fetchWithTimeout(ENDPOINTS.kp, { cache: 'no-store' });
         if (kpRes.ok) {
             const kpArr = await kpRes.json();
             if (Array.isArray(kpArr) && kpArr.length > 0) {
@@ -572,7 +551,7 @@ async function fetchDirectNoaaFallback(isTick = false) {
     } catch (e) { console.warn('Direct NOAA Kp fallback error:', e); }
 
     try {
-        const xrayRes = await fetch(ENDPOINTS.xray, { cache: 'no-store' });
+        const xrayRes = await fetchWithTimeout(ENDPOINTS.xray, { cache: 'no-store' });
         if (xrayRes.ok) {
             const xrayArr = await xrayRes.json();
             if (Array.isArray(xrayArr) && xrayArr.length > 0) {
@@ -587,7 +566,7 @@ async function fetchDirectNoaaFallback(isTick = false) {
     } catch (e) { console.warn('Direct NOAA X-ray fallback error:', e); }
 
     try {
-        const windRes = await fetch(ENDPOINTS.solarWind, { cache: 'no-store' });
+        const windRes = await fetchWithTimeout(ENDPOINTS.solarWind, { cache: 'no-store' });
         if (windRes.ok) {
             const windArr = await windRes.json();
             if (Array.isArray(windArr) && windArr.length > 0) {
@@ -601,7 +580,7 @@ async function fetchDirectNoaaFallback(isTick = false) {
     } catch (e) { console.warn('Direct NOAA wind fallback error:', e); }
 
     try {
-        const imfRes = await fetch(ENDPOINTS.imf, { cache: 'no-store' });
+        const imfRes = await fetchWithTimeout(ENDPOINTS.imf, { cache: 'no-store' });
         if (imfRes.ok) {
             const imfArr = await imfRes.json();
             if (Array.isArray(imfArr) && imfArr.length > 0) {
@@ -616,7 +595,7 @@ async function fetchDirectNoaaFallback(isTick = false) {
     } catch (e) { console.warn('Direct NOAA IMF fallback error:', e); }
 
     try {
-        const kpFcRes = await fetch(ENDPOINTS.noaa3DayKp, { cache: 'no-store' });
+        const kpFcRes = await fetchWithTimeout(ENDPOINTS.noaa3DayKp, { cache: 'no-store' });
         if (kpFcRes.ok) {
             const rows = await kpFcRes.json();
             if (Array.isArray(rows) && rows.length > 1) {
@@ -652,7 +631,7 @@ async function fetchDirectNoaaFallback(isTick = false) {
     } catch (e) { console.warn('Direct NOAA 3-day Kp fallback error:', e); }
 
     try {
-        const probRes = await fetch(ENDPOINTS.noaaFlareProb, { cache: 'no-store' });
+        const probRes = await fetchWithTimeout(ENDPOINTS.noaaFlareProb, { cache: 'no-store' });
         if (probRes.ok) {
             const probArr = await probRes.json();
             if (Array.isArray(probArr) && probArr.length > 0) {
@@ -708,7 +687,7 @@ async function syncFromSheetOnLoad(limit = LAST_ROWS_LIMIT, updateStatus = true)
     }
 
     try {
-        const response = await fetch(`${SHEET_CSV_URL}&_=${Date.now()}`, { cache: 'no-store' });
+        const response = await fetchWithTimeout(`${SHEET_CSV_URL}&_=${Date.now()}`, { cache: 'no-store' });
         if (!response.ok) throw new Error('Sheet CSV HTTP error ' + response.status);
 
         const csvText = await response.text();
@@ -831,7 +810,7 @@ async function syncFromSheetOnLoad(limit = LAST_ROWS_LIMIT, updateStatus = true)
                 }
             }
 
-            markOnlineNow(latest.timestampMs > 0 ? Math.max(latest.timestampMs, Date.now()) : Date.now());
+            markOnlineNow(Date.now());
             plannedFallbackActive = false;
             updateUI({
                 kp: latest.kp,
@@ -901,7 +880,7 @@ async function flushOfflineQueue(sheetLastMs = 0) {
     while (offlineQueue.length > 0) {
         const item = offlineQueue[0];
         try {
-            await fetch(url, {
+            await fetchWithTimeout(url, {
                 method: 'POST',
                 mode: 'no-cors',
                 body: JSON.stringify(item)
@@ -930,7 +909,7 @@ async function sendWebhookAlert(kpVal, flareVal, xrayFlux, windSpeed, windDensit
     const payload = buildPayloadFromCurrent(kpVal, flareVal, xrayFlux, windSpeed, windDensity, isAlertTrigger);
 
     try {
-        await fetch(url, {
+        await fetchWithTimeout(url, {
             method: 'POST',
             mode: 'no-cors',
             body: JSON.stringify(payload)
@@ -972,7 +951,7 @@ async function sendTestAlert() {
     if (btn) btn.innerHTML = '<i class="fa-solid fa-spinner fa-spin"></i> Sending...';
 
     try {
-        await fetch(url, {
+        await fetchWithTimeout(url, {
             method: 'POST',
             mode: 'no-cors',
             body: JSON.stringify(payload)
@@ -1006,7 +985,7 @@ async function fetchData(isTick = false) {
         const backendUrl = getBackendUrl();
         if (!backendUrl) return false;
 
-        const res = await fetch(`${backendUrl}?action=telemetry&log=${isTick ? '1' : '0'}&_=${Date.now()}`, {
+        const res = await fetchWithTimeout(`${backendUrl}?action=telemetry&log=${isTick ? '1' : '0'}&_=${Date.now()}`, {
             cache: 'no-store'
         });
         if (!res.ok) throw new Error('Backend HTTP ' + res.status);
@@ -1091,11 +1070,11 @@ async function fetchData(isTick = false) {
             solarWindDensity: windDensityVal
         }, isTick);
 
-        setConnectionStatus('live', 'Backend Live (5s Poll)');
+        setConnectionStatus('live', 'Backend Live (30s Poll)');
         return true;
     } catch (error) {
         consecutiveBackendFailures++;
-        console.warn(`Apps Script check #${consecutiveBackendFailures} failed:`, error);
+        console.warn(`Backend check #${consecutiveBackendFailures} failed:`, error);
 
         if (!hasInternetConnection()) {
             showNoInternetBanner(true);
@@ -1105,12 +1084,8 @@ async function fetchData(isTick = false) {
 
         if (consecutiveBackendFailures >= FAILURE_THRESHOLD) {
             backendWasDown = true;
-            const noaaOk = await fetchDirectNoaaFallback(isTick);
-            if (noaaOk) {
-                setConnectionStatus('sim', 'NOAA Fallback — Scheduled Sync');
-            } else {
-                activateAndSaveTimeBasedOffline(isTick, true);
-            }
+            await fetchDirectNoaaFallback(isTick);
+            setConnectionStatus('sim', 'NOAA Fallback (Retrying Sheet/Backend)');
         }
         return false;
     } finally {
